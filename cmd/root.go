@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	log2 "log"
+	"net"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
+	"os/signal"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -19,6 +21,7 @@ import (
 	"github.com/NYTimes/logrotate"
 	"github.com/apex/log"
 	"github.com/apex/log/handlers/multi"
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/gammazero/workerpool"
 	"github.com/mitchellh/colorstring"
 	"github.com/spf13/cobra"
@@ -29,10 +32,13 @@ import (
 	"github.com/pwindows/phantom-wings/environment"
 	"github.com/pwindows/phantom-wings/internal/cron"
 	"github.com/pwindows/phantom-wings/internal/database"
+	"github.com/pwindows/phantom-wings/internal/network"
 	"github.com/pwindows/phantom-wings/loggers/cli"
 	"github.com/pwindows/phantom-wings/remote"
 	"github.com/pwindows/phantom-wings/router"
 	"github.com/pwindows/phantom-wings/server"
+	"github.com/pwindows/phantom-wings/server/backup"
+	"github.com/pwindows/phantom-wings/server/filesystem/quotas"
 	"github.com/pwindows/phantom-wings/sftp"
 	"github.com/pwindows/phantom-wings/system"
 )
@@ -76,6 +82,7 @@ func init() {
 	rootCommand.PersistentFlags().StringVar(&configPath, "config", config.DefaultLocation, "set the location for the configuration file")
 	rootCommand.PersistentFlags().BoolVar(&debug, "debug", false, "pass in order to run wings in debug mode")
 
+	// Flags specifically used when running the API.
 	rootCommand.Flags().Bool("pprof", false, "if the pprof profiler should be enabled. The profiler will bind to localhost:6060 by default")
 	rootCommand.Flags().Int("pprof-block-rate", 0, "enables block profile support, may have performance impacts")
 	rootCommand.Flags().Int("pprof-port", 6060, "If provided with --pprof, the port it will run on")
@@ -90,11 +97,17 @@ func init() {
 }
 
 func rootCmdRun(cmd *cobra.Command, _ []string) {
-	printLogo()
+	if config.Get().Debug || !config.Get().Quiet {
+		printLogo()
+	}
 	log.Debug("running in debug mode")
+	log.WithField("path", filepath.Join(config.Get().System.LogDirectory, "wings.log")).Info("writing log files to disk")
 	log.WithField("config_file", configPath).Info("loading configuration from file")
 
-	checkDockerSnapAndExit()
+	if isDockerSnap() {
+		log.Error("Docker Snap installation detected. Exiting...")
+		os.Exit(1)
+	}
 
 	if ok, _ := cmd.Flags().GetBool("ignore-certificate-errors"); ok {
 		log.Warn("running with --ignore-certificate-errors: TLS certificate host chains and name will not be verified")
@@ -144,14 +157,25 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 		return
 	}
 
+	// if quotas are enabled ensure they are added and enabled.
+	if runtime.GOOS == "linux" && config.Get().System.Quotas.Enabled {
+		log.Info("validating system is configured for quotas")
+		// check if the fs is supported
+		if !quotas.IsSupportedFS() {
+			log.Fatal("failed to validate quota configuration")
+		}
+
+		log.Info("quotas are supported and enabled")
+	}
+
 	manager, err := server.NewManager(cmd.Context(), pclient)
 	if err != nil {
 		log.WithField("error", err).Fatal("failed to load server configurations")
 		return
 	}
 
-	if err := environment.ConfigureEnvironment(cmd.Context()); err != nil {
-		log.WithField("error", err).Fatal("failed to configure process environment")
+	if err := environment.ConfigureDocker(cmd.Context()); err != nil {
+		log.WithField("error", err).Fatal("failed to configure docker environment")
 		return
 	}
 
@@ -163,8 +187,9 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 		}
 	}
 
+	// Just for some nice log output.
 	for _, s := range manager.All() {
-		log.WithField("server", s.ID()).Info("finished loading configuration for server")
+		log.WithField("server", s.ID()).Info("finished loading configuration")
 	}
 
 	states, err := manager.ReadStates()
@@ -173,6 +198,9 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 	}
 
 	ticker := time.NewTicker(time.Minute)
+	// Every minute, write the current server states to the disk to allow for a more
+	// seamless hard-reboot process in which wings will re-sync server states based
+	// on its last tracked state.
 	go func() {
 		for {
 			select {
@@ -187,11 +215,15 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 		}
 	}()
 
+	// Create a new workerpool that limits us to 4 servers being bootstrapped at a time
+	// on Wings. This allows us to ensure the environment exists, write configurations,
+	// and reboot processes without causing a slow-down due to sequential booting.
 	pool := workerpool.New(4)
 	for _, serv := range manager.All() {
 		s := serv
 
-		if err := s.EnsureDataDirectoryExists(); err != nil {
+		// For each server we encounter make sure the root data directory exists.
+		if _, err := s.EnsureDataDirectoryExists(); err != nil {
 			s.Log().Error("could not create root data directory for server: not loading server...")
 			continue
 		}
@@ -203,25 +235,52 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 				st = state
 			}
 
+			// Use a timed context here to avoid booting issues where Docker hangs for a
+			// specific container that would cause Wings to be un-bootable until the entire
+			// machine is rebooted. It is much better for us to just have a single failed
+			// server instance than an entire offline node.
+			//
+			// @see https://github.com/pterodactyl/panel/issues/2475
+			// @see https://github.com/pterodactyl/panel/issues/3358
 			ctx, cancel := context.WithTimeout(cmd.Context(), time.Second*30)
 			defer cancel()
 
 			r, err := s.Environment.IsRunning(ctx)
-			if err != nil && !isEnvironmentNotFound(err) {
+			// We ignore missing containers because we don't want to actually block booting of wings at this
+			// point. If we didn't do this, and you pruned all the images and then started wings you could
+			// end up waiting a long period of time for all the images to be re-pulled on Wings boot rather
+			// than when the server itself is started.
+			if err != nil && !cerrdefs.IsNotFound(err) {
 				s.Log().WithField("error", err).Error("error checking server environment status")
 			}
 
+			// Check if the server was previously running. If so, attempt to start the server now so that Wings
+			// can pick up where it left off. If the environment does not exist at all, just create it and then allow
+			// the normal flow to execute.
+			//
+			// This does mean that booting wings after a catastrophic machine crash and wiping out the Docker images
+			// as a result will result in a slow boot.
 			if !r && (st == environment.ProcessRunningState || st == environment.ProcessStartingState) {
 				if err := s.HandlePowerAction(server.PowerActionStart); err != nil {
 					s.Log().WithField("error", err).Warn("failed to return server to running state")
 				}
 			} else if r || (!r && s.IsRunning()) {
+				// If the server is currently running on Docker, mark the process as being in that state.
+				// We never want to stop an instance that is currently running external from Wings since
+				// that is a good way of keeping things running even if Wings gets in a very corrupted state.
+				//
+				// This will also validate that a server process is running if the last tracked state we have
+				// is that it was running, but we see that the container process is not currently running.
 				s.Log().Info("detected server is running, re-attaching to process...")
+
 				s.Environment.SetState(environment.ProcessRunningState)
 				if err := s.Environment.Attach(ctx); err != nil {
 					s.Log().WithField("error", err).Warn("failed to attach to running server environment")
 				}
 			} else {
+				// At this point we've determined that the server should indeed be in an offline state, so we'll
+				// make a call to set that state just to ensure we don't ever accidentally end up with some invalid
+				// state being tracked.
 				s.Environment.SetState(environment.ProcessOfflineState)
 			}
 
@@ -234,8 +293,11 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 		})
 	}
 
+	// Wait until all the servers are ready to go before we fire up the SFTP and HTTP servers.
 	pool.StopWait()
 	defer func() {
+		// Cancel the context on all the running servers at this point, even though the
+		// program is just shutting down.
 		for _, s := range manager.All() {
 			s.CtxCancel()
 		}
@@ -248,8 +310,14 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 		s.Start()
 	}
 
+	httpConnections, sftpConnections := connectionLimits()
+	log.WithFields(log.Fields{"http": httpConnections, "sftp": sftpConnections}).Info("limiting the number of open connections, raise the open file limit for Wings to allow more")
+
 	go func() {
-		if err := sftp.New(manager).Run(); err != nil {
+		// Run the SFTP server.
+		srv := sftp.New(manager)
+		srv.MaxConnections = sftpConnections
+		if err := srv.Run(); err != nil {
 			log.WithError(err).Fatal("failed to initialize the sftp server")
 			return
 		}
@@ -257,18 +325,34 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 
 	go func() {
 		log.Info("updating server states on Panel: marking installing/restoring servers as normal")
+		// Update all the servers on the Panel to be in a valid state if they're
+		// currently marked as installing/restoring now that Wings is restarted.
 		if err := pclient.ResetServersState(cmd.Context()); err != nil {
 			log.WithField("error", err).Error("failed to reset server states on Panel: some instances may be stuck in an installing/restoring state unexpectedly")
 		}
 	}()
 
 	sys := config.Get().System
-	if err := os.MkdirAll(sys.ArchiveDirectory, 0o755); err != nil {
+	// Ensure the archive directory exists.
+	if err := os.MkdirAll(sys.ArchiveDirectory, 0o700); err != nil {
 		log.WithField("error", err).Error("failed to create archive directory")
 	}
 
-	if err := os.MkdirAll(sys.BackupDirectory, 0o755); err != nil {
+	// Ensure the backup directory exists.
+	if err := os.MkdirAll(sys.BackupDirectory, 0o700); err != nil {
 		log.WithField("error", err).Error("failed to create backup directory")
+	}
+
+	// Report local backups still stored in the legacy location. They are moved
+	// into their server's backup directory when the Panel next accesses them.
+	if count, size, err := backup.LegacyLocalArchives(); err != nil {
+		log.WithField("error", err).Warn("failed to check for local backups in the legacy location")
+	} else if count > 0 {
+		log.WithFields(log.Fields{
+			"count":      count,
+			"size_bytes": size,
+			"path":       sys.BackupDirectory,
+		}).Warn("found local backups stored in the legacy location, they will be moved into their server's backup directory when next downloaded, restored, deleted or transferred")
 	}
 
 	autotls, _ := cmd.Flags().GetBool("auto-tls")
@@ -285,25 +369,44 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 		"host_port":    api.Port,
 	}).Info("configuring internal webserver")
 
-	s := &http.Server{
-		Addr:      api.Host + ":" + strconv.Itoa(api.Port),
-		Handler:   router.Configure(manager, pclient),
-		TLSConfig: config.DefaultTLSConfig,
+	// Create a new HTTP server instance to handle inbound requests from the Panel
+	// and external clients.
+	s := router.NewServer(api.Host+":"+strconv.Itoa(api.Port), router.Configure(manager, pclient), config.DefaultTLSConfig)
+	listener, err := net.Listen("tcp", s.Addr)
+	if err != nil {
+		log.WithField("error", err).Fatal("failed to configure HTTP server")
 	}
+	listener = network.LimitListener(listener, httpConnections, "http")
+
+	// Save the state of every server and stop serving requests when Wings is asked
+	// to stop. The servers themselves keep running, and are picked up again when
+	// Wings next starts.
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	// Closed once the graceful shutdown has finished, so the process does not exit
+	// while requests are still being drained.
+	shutdownComplete := make(chan struct{})
+	go shutdownOnSignal(signals, manager, s, shutdownComplete)
 
 	profile, _ := cmd.Flags().GetBool("pprof")
 	if profile {
 		if r, _ := cmd.Flags().GetInt("pprof-block-rate"); r > 0 {
 			runtime.SetBlockProfileRate(r)
 		}
+		// Catch at least 1% of mutex contention issues.
 		runtime.SetMutexProfileFraction(100)
 
 		profilePort, _ := cmd.Flags().GetInt("pprof-port")
 		go func() {
-			http.ListenAndServe(fmt.Sprintf("localhost:%d", profilePort), nil)
+			srv := &http.Server{
+				Addr:              fmt.Sprintf("localhost:%d", profilePort),
+				ReadHeaderTimeout: router.ReadHeaderTimeout,
+			}
+			_ = srv.ListenAndServe()
 		}()
 	}
 
+	// Check if the server should run with TLS but using autocert.
 	if autotls {
 		m := autocert.Manager{
 			Prompt:     autocert.AcceptTOS,
@@ -313,32 +416,59 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 
 		log.WithField("hostname", tlshostname).Info("webserver is now listening with auto-TLS enabled; certificates will be automatically generated by Let's Encrypt")
 
+		// Hook autocert into the main http server.
 		s.TLSConfig.GetCertificate = m.GetCertificate
-		s.TLSConfig.NextProtos = append(s.TLSConfig.NextProtos, acme.ALPNProto)
+		s.TLSConfig.NextProtos = append(s.TLSConfig.NextProtos, acme.ALPNProto) // enable tls-alpn ACME challenges
 
+		// Start the autocert server.
 		go func() {
-			if err := http.ListenAndServe(":http", m.HTTPHandler(nil)); err != nil {
+			if err := router.NewServer(":http", m.HTTPHandler(nil), nil).ListenAndServe(); err != nil {
 				log.WithError(err).Error("failed to serve autocert http server")
 			}
 		}()
-		if err := s.ListenAndServeTLS("", ""); err != nil {
+		// Start the main http server with TLS using autocert.
+		if err := s.ServeTLS(listener, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.WithFields(log.Fields{"auto_tls": true, "tls_hostname": tlshostname, "error": err}).Fatal("failed to configure HTTP server using auto-tls")
 		}
+		<-shutdownComplete
 		return
 	}
 
+	// Check if main http server should run with TLS. Otherwise, reset the TLS
+	// config on the server and then serve it over normal HTTP.
 	if api.Ssl.Enabled {
-		if err := s.ListenAndServeTLS(api.Ssl.CertificateFile, api.Ssl.KeyFile); err != nil {
+		if err := s.ServeTLS(listener, api.Ssl.CertificateFile, api.Ssl.KeyFile); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.WithFields(log.Fields{"auto_tls": false, "error": err}).Fatal("failed to configure HTTPS server")
 		}
+		<-shutdownComplete
 		return
 	}
 	s.TLSConfig = nil
-	if err := s.ListenAndServe(); err != nil {
+	if err := s.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.WithField("error", err).Fatal("failed to configure HTTP server")
+	}
+	<-shutdownComplete
+}
+
+// shutdownOnSignal waits for a signal, then saves the state of every server and
+// stops the HTTP server, which returns from Serve so that Wings can exit.
+func shutdownOnSignal(signals <-chan os.Signal, manager *server.Manager, srv *http.Server, done chan<- struct{}) {
+	defer close(done)
+	sig := <-signals
+	log.WithField("signal", sig.String()).Info("received signal, shutting down")
+	if err := manager.PersistStates(); err != nil {
+		log.WithField("error", err).Warn("failed to persist server states to disk")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		log.WithField("error", err).Warn("failed to stop the HTTP server cleanly")
+		_ = srv.Close()
 	}
 }
 
+// Reads the configuration from the disk and then sets up the global singleton
+// with all the configuration values.
 func initConfig() {
 	if !filepath.IsAbs(configPath) {
 		d, err := filepath.Abs(configPath)
@@ -359,6 +489,8 @@ func initConfig() {
 	}
 }
 
+// Configures the global logger for Zap so that we can call it from any location
+// in the code without having to pass around a logger instance.
 func initLogging() {
 	dir := config.Get().System.LogDirectory
 	if err := os.MkdirAll(path.Join(dir, "/install"), 0o700); err != nil {
@@ -372,8 +504,10 @@ func initLogging() {
 	log.SetLevel(log.InfoLevel)
 	if config.Get().Debug {
 		log.SetLevel(log.DebugLevel)
+	} else if config.Get().Quiet {
+		log.SetLevel(log.WarnLevel)
 	}
-	log.SetHandler(multi.New(cli.Default, cli.New(w.File, false)))
+	log.SetHandler(multi.New(cli.Default, cli.New(w, false)))
 	log.WithField("path", p).Info("writing log files to disk")
 }
 
@@ -409,6 +543,6 @@ Default Location: %s
 [yellow]This is not a bug with this software. Please do not make a bug report
 for this issue, it will be closed.[reset]
 
-`), configNotFoundLocation)
+`), config.DefaultLocation)
 	os.Exit(1)
 }

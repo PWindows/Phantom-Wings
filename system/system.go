@@ -103,6 +103,7 @@ func GetSystemIps() ([]string, error) {
 	return ip_addrs, nil
 }
 
+// getDiskForPath finds the mountpoint where the given path is stored
 func GetSystemUtilization(root, logs, data, archive, backup, temp string) (*Utilization, error) {
 	c, err := cpu.Percent(0, false)
 	if err != nil {
@@ -199,12 +200,17 @@ func GetSystemUtilization(root, logs, data, archive, backup, temp string) (*Util
 		diskDetails = append(diskDetails, *disk)
 	}
 
+	var cpuPercent float64
+	if len(c) > 0 {
+		cpuPercent = c[0]
+	}
+
 	return &Utilization{
 		MemoryTotal: m.Total,
 		MemoryUsed:  m.Used,
 		SwapTotal:   s.Total,
 		SwapUsed:    s.Used,
-		CpuPercent:  c[0],
+		CpuPercent:  cpuPercent,
 		LoadAvg1:    l.Load1,
 		LoadAvg5:    l.Load5,
 		LoadAvg15:   l.Load15,
@@ -213,4 +219,3 @@ func GetSystemUtilization(root, logs, data, archive, backup, temp string) (*Util
 		DiskDetails: diskDetails,
 	}, nil
 }
-

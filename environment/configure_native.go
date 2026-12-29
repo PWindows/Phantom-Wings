@@ -2,8 +2,15 @@
 
 package environment
 
-import "context"
+import (
+	"context"
+	"errors"
 
-func ConfigureEnvironment(ctx context.Context) error {
+	"github.com/moby/moby/client"
+)
+
+func Docker() (*client.Client, error) { return nil, errors.New("Docker is unavailable in native mode") }
+
+func ConfigureDocker(ctx context.Context) error {
 	return nil
 }

@@ -1,48 +1,49 @@
-//go:build linux
-
 package environment
 
 import (
 	"context"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
-	"github.com/docker/docker/api/types/network"
-	"github.com/docker/docker/client"
+	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
 
 	"github.com/pwindows/phantom-wings/config"
 )
 
 var (
-	_conce  sync.Once
-	_client *client.Client
+	_conce     sync.Once
+	_client    *client.Client
+	_clientErr error
 )
 
+// Docker returns a docker client to be used throughout the codebase. Once a
+// client has been created it will be returned for all subsequent calls to this
+// function.
 func Docker() (*client.Client, error) {
-	var err error
 	_conce.Do(func() {
-		_client, err = client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+		_client, _clientErr = client.New(client.FromEnv)
 	})
-	return _client, errors.Wrap(err, "environment/docker: could not create client")
+	return _client, errors.Wrap(_clientErr, "environment/docker: could not create client")
 }
 
-func ConfigureEnvironment(ctx context.Context) error {
-	return ConfigureDocker(ctx)
-}
-
+// ConfigureDocker configures the required network for the docker environment.
 func ConfigureDocker(ctx context.Context) error {
+	// Ensure the required docker network exists on the system.
 	cli, err := Docker()
 	if err != nil {
 		return err
 	}
 
 	nw := config.Get().Docker.Network
-	resource, err := cli.NetworkInspect(ctx, nw.Name, network.InspectOptions{})
+	inspect, err := cli.NetworkInspect(ctx, nw.Name, client.NetworkInspectOptions{})
 	if err != nil {
-		if !client.IsErrNotFound(err) {
+		if !cerrdefs.IsNotFound(err) {
 			return err
 		}
 
@@ -51,11 +52,13 @@ func ConfigureDocker(ctx context.Context) error {
 			return err
 		}
 
-		resource, err = cli.NetworkInspect(ctx, nw.Name, network.InspectOptions{})
+		// Re-inspect the network after creation to get the actual configuration
+		inspect, err = cli.NetworkInspect(ctx, nw.Name, client.NetworkInspectOptions{})
 		if err != nil {
 			return errors.Wrap(err, "environment/docker: failed to inspect newly created network")
 		}
 	}
+	resource := inspect.Network
 
 	config.Update(func(c *config.Configuration) {
 		c.Docker.Network.Driver = resource.Driver
@@ -72,21 +75,23 @@ func ConfigureDocker(ctx context.Context) error {
 			c.Docker.Network.ISPN = false
 		}
 
+		// Update the interface configuration with the actual assigned values from Docker
+		// Skip IPAM processing for special drivers that don't have normal IPAM configs
 		if c.Docker.Network.Driver != "host" && c.Docker.Network.Driver != "overlay" && c.Docker.Network.Driver != "weavemesh" {
 			for _, ipamCfg := range resource.IPAM.Config {
-				if ipamCfg.Subnet == "" {
+				if !ipamCfg.Subnet.IsValid() {
 					continue
 				}
-				if strings.Contains(ipamCfg.Subnet, ":") {
-					c.Docker.Network.Interfaces.V6.Subnet = ipamCfg.Subnet
-					if ipamCfg.Gateway != "" {
-						c.Docker.Network.Interfaces.V6.Gateway = ipamCfg.Gateway
+				if ipamCfg.Subnet.Addr().Is6() {
+					c.Docker.Network.Interfaces.V6.Subnet = ipamCfg.Subnet.String()
+					if ipamCfg.Gateway.IsValid() {
+						c.Docker.Network.Interfaces.V6.Gateway = ipamCfg.Gateway.String()
 					}
 				} else {
-					c.Docker.Network.Interfaces.V4.Subnet = ipamCfg.Subnet
-					if ipamCfg.Gateway != "" {
-						c.Docker.Network.Interfaces.V4.Gateway = ipamCfg.Gateway
-						c.Docker.Network.Interface = ipamCfg.Gateway
+					c.Docker.Network.Interfaces.V4.Subnet = ipamCfg.Subnet.String()
+					if ipamCfg.Gateway.IsValid() {
+						c.Docker.Network.Interfaces.V4.Gateway = ipamCfg.Gateway.String()
+						c.Docker.Network.Interface = ipamCfg.Gateway.String()
 					}
 				}
 			}
@@ -95,25 +100,31 @@ func ConfigureDocker(ctx context.Context) error {
 	return nil
 }
 
+// Creates a new network on the machine if one does not exist already.
+// If the configured subnet conflicts with existing networks, it will automatically
+// retry with Docker auto-assigning the subnet to avoid "Pool overlaps" errors.
 func createDockerNetwork(ctx context.Context, cli *client.Client) error {
 	nw := config.Get().Docker.Network
 	enableIPv6 := nw.IPv6
 
+	// Build IPAM config with the configured subnets
 	ipamConfigs := []network.IPAMConfig{}
 	if nw.Interfaces.V4.Subnet != "" {
-		ipamConfigs = append(ipamConfigs, network.IPAMConfig{
-			Subnet:  nw.Interfaces.V4.Subnet,
-			Gateway: nw.Interfaces.V4.Gateway,
-		})
+		cfg, err := ipamConfig(nw.Interfaces.V4.Subnet, nw.Interfaces.V4.Gateway)
+		if err != nil {
+			return errors.Wrap(err, "environment/docker: invalid IPv4 network interface configuration")
+		}
+		ipamConfigs = append(ipamConfigs, cfg)
 	}
 	if enableIPv6 && nw.Interfaces.V6.Subnet != "" {
-		ipamConfigs = append(ipamConfigs, network.IPAMConfig{
-			Subnet:  nw.Interfaces.V6.Subnet,
-			Gateway: nw.Interfaces.V6.Gateway,
-		})
+		cfg, err := ipamConfig(nw.Interfaces.V6.Subnet, nw.Interfaces.V6.Gateway)
+		if err != nil {
+			return errors.Wrap(err, "environment/docker: invalid IPv6 network interface configuration")
+		}
+		ipamConfigs = append(ipamConfigs, cfg)
 	}
 
-	createOpts := network.CreateOptions{
+	createOpts := client.NetworkCreateOptions{
 		Driver:     nw.Driver,
 		EnableIPv6: &enableIPv6,
 		Internal:   nw.IsInternal,
@@ -121,7 +132,7 @@ func createDockerNetwork(ctx context.Context, cli *client.Client) error {
 			Config: ipamConfigs,
 		},
 		Options: map[string]string{
-			"encryption":                                      "false",
+			"encryption": "false",
 			"com.docker.network.bridge.default_bridge":       "false",
 			"com.docker.network.bridge.enable_icc":           strconv.FormatBool(nw.EnableICC),
 			"com.docker.network.bridge.enable_ip_masquerade": "true",
@@ -131,20 +142,49 @@ func createDockerNetwork(ctx context.Context, cli *client.Client) error {
 		},
 	}
 
+	// Try to create the network with the configured subnet
 	_, err := cli.NetworkCreate(ctx, nw.Name, createOpts)
 	if err != nil {
+		// Check if the error is a pool overlap issue
 		errStr := err.Error()
 		if strings.Contains(errStr, "Pool overlaps") || strings.Contains(errStr, "invalid pool request") {
 			log.Warn("configured subnet conflicts with existing network, letting Docker auto-assign subnet...")
-			createOpts.IPAM = &network.IPAM{Driver: "default"}
+
+			// Retry without specifying IPAM config - let Docker auto-assign
+			createOpts.IPAM = &network.IPAM{
+				Driver: "default",
+				// Don't specify Config - let Docker choose available subnets
+			}
+
 			_, err = cli.NetworkCreate(ctx, nw.Name, createOpts)
 			if err != nil {
 				return errors.Wrap(err, "environment/docker: failed to create network even with auto-assigned subnet")
 			}
+
 			log.Info("network created successfully with Docker auto-assigned subnet")
 		} else {
 			return errors.Wrap(err, "environment/docker: failed to create network")
 		}
 	}
+
 	return nil
+}
+
+// ipamConfig parses a subnet and optional gateway from the Wings configuration
+// into the form expected by the Docker API.
+func ipamConfig(subnet, gateway string) (network.IPAMConfig, error) {
+	var cfg network.IPAMConfig
+	prefix, err := netip.ParsePrefix(strings.TrimSpace(subnet))
+	if err != nil {
+		return cfg, errors.Wrapf(err, "invalid subnet %q", subnet)
+	}
+	cfg.Subnet = prefix
+	if gateway = strings.TrimSpace(gateway); gateway != "" {
+		addr, err := netip.ParseAddr(gateway)
+		if err != nil {
+			return cfg, errors.Wrapf(err, "invalid gateway %q", gateway)
+		}
+		cfg.Gateway = addr
+	}
+	return cfg, nil
 }

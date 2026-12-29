@@ -3,10 +3,12 @@ package environment
 import (
 	"fmt"
 	"math"
+	"os"
+	"runtime"
 	"strconv"
 
 	"github.com/apex/log"
-	"github.com/docker/docker/api/types/container"
+	"github.com/moby/moby/api/types/container"
 
 	"github.com/pwindows/phantom-wings/config"
 )
@@ -108,13 +110,26 @@ func boolPtr(b bool) *bool {
 // that Docker understands.
 func (l Limits) AsContainerResources() container.Resources {
 	pids := l.ProcessLimit()
+
 	resources := container.Resources{
 		Memory:            l.BoundedMemoryLimit(),
 		MemoryReservation: l.MemoryLimit * 1024 * 1024,
 		MemorySwap:        l.ConvertedSwap(),
-		BlkioWeight:       l.IoWeight,
-		OomKillDisable:    boolPtr(!l.OOMKiller),
 		PidsLimit:         &pids,
+	}
+
+	// Only set the block IO weight when the host's cgroup hierarchy can honor it.
+	if blkioWeightSupported() {
+		resources.BlkioWeight = l.IoWeight
+	}
+
+	// If the user wants to disable the OOM killer, we need to handle it differently
+	// depending on the cgroup version. Docker rejects the OomKillDisable option on
+	// hosts running cgroup v2, so only send it when the legacy hierarchy is in use.
+	if !l.OOMKiller {
+		if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err != nil {
+			resources.OomKillDisable = boolPtr(true)
+		}
 	}
 
 	// If the CPU Limit is not set, don't send any of these fields through. Providing
@@ -122,9 +137,15 @@ func (l Limits) AsContainerResources() container.Resources {
 	//
 	// @see https://github.com/pterodactyl/panel/issues/3988
 	if l.CpuLimit > 0 {
-		resources.CPUQuota = l.CpuLimit * 1_000
-		resources.CPUPeriod = 100_000
-		resources.CPUShares = 1024
+		cfg := config.Get().Docker
+		period := cfg.CpuPeriodMicroseconds()
+		quota := l.CpuLimit * period / 100
+		if quota < 1_000 {
+			quota = 1_000
+		}
+		resources.CPUQuota = quota
+		resources.CPUPeriod = period
+		resources.CPUShares = cfg.CpuShares
 	}
 
 	// Similar to above, don't set the specific assigned CPUs if we didn't actually limit
@@ -134,6 +155,31 @@ func (l Limits) AsContainerResources() container.Resources {
 	}
 
 	return resources
+}
+
+// blkioWeightSupported reports whether the host's cgroup hierarchy can honor a
+// container block IO weight. On cgroup v2 the io.weight knob must be present or
+// runc fails container creation; cgroup v1/hybrid always supports it.
+func blkioWeightSupported() bool {
+	// Only Linux has a cgroup hierarchy; on other platforms (e.g. macOS with
+	// Docker Desktop) setting the weight is rejected by the daemon.
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	// cgroup v1/hybrid honors the weight via blkio.weight; only v2 needs probing.
+	if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err != nil {
+		return true
+	}
+	// On v2 the knob lives on the delegated child cgroups, not the root.
+	for _, p := range []string{
+		"/sys/fs/cgroup/system.slice/io.weight",
+		"/sys/fs/cgroup/io.weight",
+	} {
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 type Variables map[string]interface{}
@@ -149,21 +195,21 @@ func (v Variables) Get(key string) string {
 		return ""
 	}
 
-	switch val.(type) {
+	switch v := val.(type) {
 	case int:
-		return strconv.Itoa(val.(int))
+		return strconv.Itoa(v)
 	case int32:
-		return strconv.FormatInt(val.(int64), 10)
+		return strconv.FormatInt(int64(v), 10)
 	case int64:
-		return strconv.FormatInt(val.(int64), 10)
+		return strconv.FormatInt(v, 10)
 	case float32:
-		return fmt.Sprintf("%f", val.(float32))
+		return fmt.Sprintf("%f", v)
 	case float64:
-		return fmt.Sprintf("%f", val.(float64))
+		return fmt.Sprintf("%f", v)
 	case bool:
-		return strconv.FormatBool(val.(bool))
+		return strconv.FormatBool(v)
 	case string:
-		return val.(string)
+		return v
 	}
 
 	// TODO: I think we can add a check for val == nil and return an empty string for those

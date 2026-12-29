@@ -2,4 +2,4 @@
 
 package cmd
 
-func checkDockerSnapAndExit() {}
+func isDockerSnap() bool { return false }

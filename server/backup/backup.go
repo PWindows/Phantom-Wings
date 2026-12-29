@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"archive/tar"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -8,9 +9,11 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"strings"
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
+	"github.com/google/uuid"
 	"github.com/mholt/archives"
 	"golang.org/x/sync/errgroup"
 
@@ -31,6 +34,26 @@ const (
 	LocalBackupAdapter AdapterType = "wings"
 	S3BackupAdapter    AdapterType = "s3"
 )
+
+const (
+	// PelicanConfigFile is the name of the server configuration stored as the
+	// first entry of a backup archive.
+	PelicanConfigFile = ".pelicanconfig"
+	// MaxPelicanConfigSize is the largest server configuration that is stored, the
+	// Panel does not read a larger one.
+	MaxPelicanConfigSize = 64 * 1024
+)
+
+// IsPelicanConfigEntry reports whether an archive entry is the server
+// configuration written by Wings, rather than a file from the server's directory.
+func IsPelicanConfigEntry(info fs.FileInfo) bool {
+	fi, ok := info.(archives.FileInfo)
+	if !ok {
+		return false
+	}
+	header, ok := fi.Header.(*tar.Header)
+	return ok && filesystem.IsPreludeHeader(header, PelicanConfigFile)
+}
 
 // RestoreCallback is a generic restoration callback that exists for both local
 // and remote backups allowing the files to be restored.
@@ -83,6 +106,10 @@ type Backup struct {
 	// compatible with a standard .gitignore structure.
 	Ignore string `json:"ignore"`
 
+	// The server configuration sent by the Panel, stored as the first entry of
+	// the archive so a new server can be created from the backup.
+	pelicanConfig []byte
+
 	client     remote.Client
 	adapter    AdapterType
 	logContext map[string]interface{}
@@ -92,19 +119,62 @@ func (b *Backup) SetClient(c remote.Client) {
 	b.client = c
 }
 
+// SetPelicanConfig sets the server configuration stored as the first entry of the
+// archive. Nothing is stored when it is empty.
+func (b *Backup) SetPelicanConfig(config []byte) {
+	b.pelicanConfig = config
+}
+
+// archiveOptions returns the options used to create this backup's archive.
+func (b *Backup) archiveOptions(ignore string) []filesystem.ArchiveOption {
+	opts := []filesystem.ArchiveOption{filesystem.WithIgnored(ignore)}
+	if len(b.pelicanConfig) > 0 {
+		opts = append(opts, filesystem.WithPrelude(PelicanConfigFile, b.pelicanConfig))
+	}
+	return opts
+}
+
 func (b *Backup) Identifier() string {
 	return b.Uuid
+}
+
+func (b *Backup) normalizedIdentifier() (string, error) {
+	parsed, err := uuid.Parse(b.Identifier())
+	if err != nil || len(b.Identifier()) != len(parsed.String()) || parsed.String() != strings.ToLower(b.Identifier()) {
+		return "", errors.New("backup: identifier must be a valid UUID")
+	}
+	return parsed.String(), nil
+}
+
+func (b *Backup) validateIdentifier() error {
+	identifier, err := b.normalizedIdentifier()
+	if err != nil {
+		return err
+	}
+	// Only write when normalizing changes the identifier: Details validates it
+	// from two goroutines at once.
+	if b.Uuid != identifier {
+		b.Uuid = identifier
+	}
+	return nil
 }
 
 func (b *Backup) ServerId() string { return b.ServerUuid }
 
 // Path returns the path for this specific backup.
 func (b *Backup) Path() string {
-	return path.Join(config.Get().System.BackupDirectory, b.ServerId(), b.Identifier()+".tar.gz")
+	identifier, err := b.normalizedIdentifier()
+	if err != nil {
+		identifier = path.Base(b.Identifier())
+	}
+	return path.Join(config.Get().System.BackupDirectory, b.ServerId(), identifier+".tar.gz")
 }
 
 // Size returns the size of the generated backup.
 func (b *Backup) Size() (int64, error) {
+	if err := b.validateIdentifier(); err != nil {
+		return 0, err
+	}
 	st, err := os.Stat(b.Path())
 	if err != nil {
 		return 0, err
@@ -115,6 +185,9 @@ func (b *Backup) Size() (int64, error) {
 
 // Checksum returns the SHA256 checksum of a backup.
 func (b *Backup) Checksum() ([]byte, error) {
+	if err := b.validateIdentifier(); err != nil {
+		return nil, err
+	}
 	h := sha1.New()
 
 	f, err := os.Open(b.Path())
@@ -134,6 +207,10 @@ func (b *Backup) Checksum() ([]byte, error) {
 // Details returns both the checksum and size of the archive currently stored on
 // the disk to the caller.
 func (b *Backup) Details(ctx context.Context, parts []remote.BackupPart) (*ArchiveDetails, error) {
+	// Normalize the identifier before Checksum and Size read it concurrently.
+	if err := b.validateIdentifier(); err != nil {
+		return nil, err
+	}
 	ad := ArchiveDetails{ChecksumType: "sha1", Parts: parts}
 	g, ctx := errgroup.WithContext(ctx)
 

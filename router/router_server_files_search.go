@@ -1,14 +1,15 @@
 package router
 
 import (
+	"context"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/pwindows/phantom-wings/config"
-	"github.com/pwindows/phantom-wings/internal/ufs"
 	"github.com/pwindows/phantom-wings/router/middleware"
 	"github.com/pwindows/phantom-wings/server"
 	"github.com/pwindows/phantom-wings/server/filesystem"
@@ -16,7 +17,7 @@ import (
 
 // Structs needed to respond with the matched files and all their info
 type customFileInfo struct {
-	ufs.FileInfo
+	os.FileInfo
 	newName string
 }
 
@@ -25,7 +26,7 @@ func (cfi customFileInfo) Name() string {
 }
 
 // Helper function to append matched entries
-func appendMatchedEntry(matchedEntries *[]filesystem.Stat, fileInfo ufs.FileInfo, fullPath string, fileType string) {
+func appendMatchedEntry(matchedEntries *[]filesystem.Stat, fileInfo os.FileInfo, fullPath string, fileType string) {
 	*matchedEntries = append(*matchedEntries, filesystem.Stat{
 		FileInfo: customFileInfo{
 			FileInfo: fileInfo,
@@ -51,32 +52,41 @@ func isBlacklisted(dirName string) bool {
 }
 
 // Recursive function to search through directories
-func searchDirectory(s *server.Server, dir string, patternLower string, depth int, matchedEntries *[]filesystem.Stat, matchedDirectories *[]string, c *gin.Context) {
+func searchDirectory(ctx context.Context, s *server.Server, dir string, patternLower string, depth int, matchedEntries *[]filesystem.Stat) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if depth > config.Get().SearchRecursion.MaxRecursionDepth {
-		return // Stop recursion if depth exceeds
+		return nil // Stop recursion if depth exceeds
 	}
 
 	stats, err := s.Filesystem().ListDirectory(dir)
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{"message": "Directory not found"})
-		return
+		if depth == 0 {
+			return err
+		}
+		return nil
 	}
 
 	for _, fileInfo := range stats {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		fileName := fileInfo.Name()
 		fileType := fileInfo.Mimetype
 		fileNameLower := strings.ToLower(fileName)
 		fullPath := filepath.Join(dir, fileName)
 
-		// Store directories separately
+		// Traverse subdirectories recursively
 		if fileType == "inode/directory" {
 			if isBlacklisted(fileNameLower) {
 				continue // Skip blacklisted directories
 			}
-			*matchedDirectories = append(*matchedDirectories, fullPath)
 
-			// Recursive search in the matched directory
-			searchDirectory(s, fullPath, patternLower, depth+1, matchedEntries, matchedDirectories, c)
+			// Recursive search in the subdirectory
+			if err := searchDirectory(ctx, s, fullPath, patternLower, depth+1, matchedEntries); err != nil {
+				return err
+			}
 		}
 
 		// Wildcard or exact matching logic
@@ -102,6 +112,7 @@ func searchDirectory(s *server.Server, dir string, patternLower string, depth in
 			}
 		}
 	}
+	return nil
 }
 
 func getFilesBySearch(c *gin.Context) {
@@ -118,12 +129,17 @@ func getFilesBySearch(c *gin.Context) {
 		return
 	}
 
-	// Prepare slices to store matched stats and directories
+	// Prepare slice to store matched stats
 	matchedEntries := []filesystem.Stat{}
-	matchedDirectories := []string{}
 
 	// Start the search from the initial directory
-	searchDirectory(s, dir, patternLower, 0, &matchedEntries, &matchedDirectories, c)
+	if err := searchDirectory(c.Request.Context(), s, dir, patternLower, 0, &matchedEntries); err != nil {
+		if c.Request.Context().Err() != nil {
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"message": "Directory not found"})
+		return
+	}
 
 	// Return all matched files with their stats and the name now included the directory
 	c.JSON(http.StatusOK, matchedEntries)

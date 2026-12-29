@@ -11,9 +11,11 @@ import (
 	"path/filepath"
 	"strings"
 
+	"emperror.dev/errors"
 	"github.com/apex/log"
 	"github.com/pwindows/phantom-wings/config"
 	"github.com/pwindows/phantom-wings/internal/progress"
+	"github.com/pwindows/phantom-wings/server/backup"
 	"github.com/pwindows/phantom-wings/server/filesystem"
 )
 
@@ -27,8 +29,11 @@ func (t *Transfer) Archive() (*Archive, error) {
 			return nil, fmt.Errorf("transfer: failed to get server disk usage: %w", err)
 		}
 
-		// Create a new archive instance and assign it to the transfer.
-		t.archive = NewArchive(t, uint64(rawSize))
+		a, err := t.Server.Filesystem().NewArchive(".", filesystem.WithProgress(progress.NewProgress(uint64(rawSize))))
+		if err != nil {
+			return nil, errors.WrapIf(err, "server/transfer: failed to create archive")
+		}
+		t.archive = &Archive{archive: a, transfer: t}
 	}
 
 	return t.archive, nil
@@ -37,10 +42,20 @@ func (t *Transfer) Archive() (*Archive, error) {
 func (a *Archive) StreamBackups(ctx context.Context, mp *multipart.Writer) error {
 	// In theory this can't happen as this function is only called if there is at least 1 backup but just to be sure
 	if len(a.transfer.BackupUUIDs) == 0 {
-        a.transfer.Log().Debug("no backups specified for transfer")
-        return nil
-    }
-	
+		a.transfer.Log().Debug("no backups specified for transfer")
+		return nil
+	}
+
+	// Move any of the requested backups still stored in the legacy location into
+	// the server's backup directory so they are included in the transfer. If one
+	// cannot be moved the transfer fails, rather than completing without a backup
+	// the Panel expects to be on the new node.
+	for _, id := range a.transfer.BackupUUIDs {
+		if err := backup.NewLocal(nil, id, a.transfer.Server.ID(), "").MigrateLegacy(); err != nil {
+			return fmt.Errorf("transfer: failed to move backup %s from legacy location: %w", id, err)
+		}
+	}
+
 	cfg := config.Get()
 	backupPath := filepath.Join(cfg.System.BackupDirectory, a.transfer.Server.ID())
 
@@ -55,27 +70,27 @@ func (a *Archive) StreamBackups(ctx context.Context, mp *multipart.Writer) error
 		return err
 	}
 
-    // Create a set of backup UUIDs for quick lookup
-    backupSet := make(map[string]bool)
-    for _, uuid := range a.transfer.BackupUUIDs {
-        backupSet[uuid+".tar.gz"] = true // Backup files are stored as UUID.tar.gz
-    }
+	// Create a set of backup UUIDs for quick lookup
+	backupSet := make(map[string]bool)
+	for _, uuid := range a.transfer.BackupUUIDs {
+		backupSet[uuid+".tar.gz"] = true // Backup files are stored as UUID.tar.gz
+	}
 
-    var backupsToTransfer []os.DirEntry
-    for _, entry := range entries {
-        if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".tar.gz") {
-            if backupSet[entry.Name()] {
-                backupsToTransfer = append(backupsToTransfer, entry)
-            }
-        }
-    }
+	var backupsToTransfer []os.DirEntry
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".tar.gz") {
+			if backupSet[entry.Name()] {
+				backupsToTransfer = append(backupsToTransfer, entry)
+			}
+		}
+	}
 
-    totalBackups := len(backupsToTransfer)
-    if totalBackups == 0 {
-        a.transfer.Log().Debug("no matching backup files found")
-        return nil
-    }
-	
+	totalBackups := len(backupsToTransfer)
+	if totalBackups == 0 {
+		a.transfer.Log().Debug("no matching backup files found")
+		return nil
+	}
+
 	a.transfer.Log().Infof("Starting transfer of %d backup files", totalBackups)
 	a.transfer.SendMessage(fmt.Sprintf("Starting transfer of %d backup files", totalBackups))
 
@@ -181,17 +196,6 @@ type Archive struct {
 	backupsStreamed int
 }
 
-// NewArchive returns a new archive associated with the given transfer.
-func NewArchive(t *Transfer, size uint64) *Archive {
-	return &Archive{
-		archive: &filesystem.Archive{
-			Filesystem: t.Server.Filesystem(),
-			Progress:   progress.NewProgress(size),
-		},
-		transfer: t,
-	}
-}
-
 // Stream returns a reader that can be used to stream the contents of the archive.
 func (a *Archive) Stream(ctx context.Context, w io.Writer) error {
 	return a.archive.Stream(ctx, w)
@@ -199,5 +203,5 @@ func (a *Archive) Stream(ctx context.Context, w io.Writer) error {
 
 // Progress returns the current progress of the archive.
 func (a *Archive) Progress() *progress.Progress {
-	return a.archive.Progress
+	return a.archive.Progress()
 }
