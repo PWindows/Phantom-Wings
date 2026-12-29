@@ -6,15 +6,19 @@ import (
 	"context"
 	"io"
 	"math"
+	"strings"
 	"time"
 
 	"emperror.dev/errors"
-	"github.com/docker/docker/api/types/container"
 	"github.com/goccy/go-json"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
 
 	"github.com/pwindows/phantom-wings/environment"
 )
 
+// Uptime returns the current uptime of the container in milliseconds. If the
+// container is not currently running this will return 0.
 func (e *Environment) Uptime(ctx context.Context) (int64, error) {
 	ins, err := e.ContainerInspect(ctx)
 	if err != nil {
@@ -30,6 +34,8 @@ func (e *Environment) Uptime(ctx context.Context) (int64, error) {
 	return time.Since(started).Milliseconds(), nil
 }
 
+// Attach to the instance and then automatically emit an event whenever the resource usage for the
+// server process changes.
 func (e *Environment) pollResources(ctx context.Context) error {
 	if e.st.Load() == environment.ProcessOfflineState {
 		return errors.New("cannot enable resource polling on a stopped server")
@@ -38,7 +44,7 @@ func (e *Environment) pollResources(ctx context.Context) error {
 	e.log().Info("starting resource polling for container")
 	defer e.log().Debug("stopped resource polling for container")
 
-	stats, err := e.client.ContainerStats(ctx, e.Id, true)
+	stats, err := e.client.ContainerStats(ctx, e.Id, client.ContainerStatsOptions{Stream: true})
 	if err != nil {
 		return err
 	}
@@ -65,6 +71,7 @@ func (e *Environment) pollResources(ctx context.Context) error {
 				return nil
 			}
 
+			// Disable collection if the server is in an offline state and this process is still running.
 			if e.st.Load() == environment.ProcessOfflineState {
 				e.log().Debug("process in offline state while resource polling is still active; stopping poll")
 				return nil
@@ -78,7 +85,7 @@ func (e *Environment) pollResources(ctx context.Context) error {
 				Uptime:      uptime,
 				Memory:      calculateDockerMemory(v.MemoryStats),
 				MemoryLimit: v.MemoryStats.Limit,
-				CpuAbsolute: calculateDockerAbsoluteCpu(v.PreCPUStats, v.CPUStats),
+				CpuAbsolute: calculateDockerAbsoluteCpu(v),
 				Network:     environment.NetworkStats{},
 			}
 
@@ -87,34 +94,55 @@ func (e *Environment) pollResources(ctx context.Context) error {
 				st.Network.TxBytes += nw.TxBytes
 			}
 
+			// Docker surfaces cgroup block I/O counters through the blkio
+			// recursive list on both cgroup v1 ("Read"/"Write") and v2
+			// ("read"/"write" from io.stat), so match the op case-insensitively.
+			for _, bio := range v.BlkioStats.IoServiceBytesRecursive {
+				if strings.EqualFold(bio.Op, "read") {
+					st.DiskIo.ReadBytes += bio.Value
+				} else if strings.EqualFold(bio.Op, "write") {
+					st.DiskIo.WriteBytes += bio.Value
+				}
+			}
+
 			e.Events().Publish(environment.ResourceEvent, st)
 		}
 	}
 }
 
+// The "docker stats" CLI call does not return the same value as the types.MemoryStats.Usage
+// value which can be rather confusing to people trying to compare panel usage to
+// their stats output.
+//
+// This math is from their CLI repository in order to show the same values to avoid people
+// bothering me about it. It should also reflect a slightly more correct memory value anyways.
+//
+// @see https://github.com/docker/cli/blob/96e1d1d6/cli/command/container/stats_helpers.go#L227-L249
 func calculateDockerMemory(stats container.MemoryStats) uint64 {
 	if v, ok := stats.Stats["total_inactive_file"]; ok && v < stats.Usage {
 		return stats.Usage - v
 	}
+
 	if v := stats.Stats["inactive_file"]; v < stats.Usage {
 		return stats.Usage - v
 	}
+
 	return stats.Usage
 }
 
-func calculateDockerAbsoluteCpu(pStats container.CPUStats, stats container.CPUStats) float64 {
-	cpuDelta := float64(stats.CPUUsage.TotalUsage) - float64(pStats.CPUUsage.TotalUsage)
-	systemDelta := float64(stats.SystemUsage) - float64(pStats.SystemUsage)
-	cpus := float64(stats.OnlineCPUs)
-	if cpus == 0.0 {
-		cpus = float64(len(stats.CPUUsage.PercpuUsage))
+// Calculates the absolute CPU usage used by the server process on the system, not constrained
+// by the defined CPU limits on the container.
+//
+// CPU time is compared to the elapsed time between samples because Podman's Docker-compatible API
+// does not provide Docker-equivalent SystemUsage values.
+func calculateDockerAbsoluteCpu(stats container.StatsResponse) float64 {
+	current := stats.CPUStats.CPUUsage.TotalUsage
+	previous := stats.PreCPUStats.CPUUsage.TotalUsage
+	if current <= previous || stats.PreRead.IsZero() || !stats.Read.After(stats.PreRead) {
+		return 0
 	}
-	percent := 0.0
-	if systemDelta > 0.0 && cpuDelta > 0.0 {
-		percent = (cpuDelta / systemDelta) * 100.0
-		if cpus > 0 {
-			percent *= cpus
-		}
-	}
-	return math.Round(percent*1000) / 1000
+
+	cpuDelta := float64(current - previous)
+	timeDelta := float64(stats.Read.Sub(stats.PreRead).Nanoseconds())
+	return math.Round((cpuDelta/timeDelta)*100*1000) / 1000
 }

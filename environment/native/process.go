@@ -32,8 +32,8 @@ type managedProcess struct {
 	stdin    io.WriteCloser
 	attached bool
 
-	startedAt time.Time
-	exitCodeVal  uint32
+	startedAt   time.Time
+	exitCodeVal uint32
 }
 
 func (e *Environment) workingDir() string {

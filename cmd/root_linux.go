@@ -1,34 +1,26 @@
-//go:build linux
-
 package cmd
 
 import (
 	"context"
-	"os"
 	"strings"
 
 	"github.com/apex/log"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 )
 
 func isDockerSnap() bool {
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		log.Fatalf("Unable to initialize Docker client: %s", err)
 	}
-	defer cli.Close()
 
-	info, err := cli.Info(context.Background())
+	defer cli.Close() // Close the client when the function returns (should not be needed, but just to be safe)
+
+	info, err := cli.Info(context.Background(), client.InfoOptions{})
 	if err != nil {
 		log.Fatalf("Unable to get Docker info: %s", err)
 	}
 
-	return strings.Contains(info.DockerRootDir, "/var/snap/docker")
-}
-
-func checkDockerSnapAndExit() {
-	if isDockerSnap() {
-		log.Error("Docker Snap installation detected. Exiting...")
-		os.Exit(1)
-	}
+	// Check if Docker root directory contains '/var/snap/docker'
+	return strings.Contains(info.Info.DockerRootDir, "/var/snap/docker")
 }

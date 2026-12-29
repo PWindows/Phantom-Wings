@@ -43,8 +43,19 @@ type ConfigurationMeta struct {
 	Description string `json:"description"`
 }
 
+// Configuration is the configuration of a server, as provided by the Panel. The
+// values are kept in an embedded struct so that a new configuration can replace
+// them without also overwriting the mutex that guards them.
 type Configuration struct {
 	mu sync.RWMutex
+
+	configurationData
+}
+
+type configurationData struct {
+	// P_ID is the database id from the panel that is guaranteed to be unique
+	// this is being used for quotas
+	Pid int `json:"id"`
 
 	// The unique identifier for the server that should be used when referencing
 	// it against the Panel API (and internally). This will be used when naming
@@ -89,6 +100,14 @@ func (s *Server) Config() *Configuration {
 	return &s.cfg
 }
 
+// snapshot returns a copy of the configuration that is read while holding the
+// lock, so it is consistent and safe to use without holding the lock.
+func (c *Configuration) snapshot() Configuration {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return Configuration{configurationData: c.configurationData}
+}
+
 // DiskSpace returns the amount of disk space available to a server in bytes.
 func (s *Server) DiskSpace() int64 {
 	s.cfg.mu.RLock()
@@ -108,8 +127,24 @@ func (c *Configuration) GetUuid() string {
 	return c.Uuid
 }
 
+func (c *Configuration) GetPID() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Pid
+}
+
 func (c *Configuration) SetSuspended(s bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.Suspended = s
+}
+
+// SwapSuspended atomically sets the suspended flag under c.mu and returns its
+// previous value.
+func (c *Configuration) SwapSuspended(s bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prev := c.Suspended
+	c.Suspended = s
+	return prev
 }

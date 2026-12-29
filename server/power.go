@@ -6,10 +6,12 @@ import (
 	"time"
 
 	"emperror.dev/errors"
+	"github.com/apex/log"
 	"github.com/google/uuid"
-
 	"github.com/pwindows/phantom-wings/config"
 	"github.com/pwindows/phantom-wings/environment"
+	"github.com/pwindows/phantom-wings/server/filesystem/quotas"
+	"github.com/pwindows/phantom-wings/system"
 )
 
 type PowerAction string
@@ -40,10 +42,62 @@ func (pa PowerAction) IsStart() bool {
 	return pa == PowerActionStart || pa == PowerActionRestart
 }
 
+// terminateBootWait is how long a termination event waits for a start or restart
+// that is still booting the server before terminating without the power lock.
+var terminateBootWait = 30 * time.Second
+
+// isBooting reports whether the server process is offline or starting. When the
+// power lock is held in one of these states, a start or restart is running its
+// pre-boot steps or creating and starting the container.
+func (s *Server) isBooting() bool {
+	st := s.Environment.State()
+	return st == environment.ProcessOfflineState || st == environment.ProcessStartingState
+}
+
 // ExecutingPowerAction checks if there is currently a power action being
 // processed for the server.
 func (s *Server) ExecutingPowerAction() bool {
 	return s.powerLock.IsLocked()
+}
+
+// LockForIncomingTransfer prepares the server to receive an incoming transfer
+// into itself (see WithTransfersIntoExistingServers). It takes the power action
+// lock, so a start that is already past its checks in HandlePowerAction finishes
+// first and no new one can begin, and fails if the server is not offline or is
+// installing, restoring or already transferring. On success the server is marked
+// as transferring; the caller holds the lock until the transfer is done and then
+// calls release.
+func (s *Server) LockForIncomingTransfer() (release func(), err error) {
+	if err := s.powerLock.Acquire(); err != nil {
+		return nil, errors.Wrap(err, "server: a power action is in progress")
+	}
+	switch {
+	case s.IsInstalling() || s.IsRestoring() || s.IsTransferring():
+		err = s.lifecycleBusyError()
+	case s.Environment == nil || s.Environment.State() != environment.ProcessOfflineState:
+		err = ErrIsRunning
+	case !s.StartTransferring():
+		// An install or restore started after the checks above.
+		err = s.lifecycleBusyError()
+	}
+	if err != nil {
+		s.powerLock.Release()
+		return nil, err
+	}
+	return s.powerLock.Release, nil
+}
+
+// lifecycleBusyError returns the error for the lifecycle operation that is in
+// progress on the server, once StartTransferring has refused to start.
+func (s *Server) lifecycleBusyError() error {
+	switch {
+	case s.IsInstalling():
+		return ErrServerIsInstalling
+	case s.IsRestoring():
+		return ErrServerIsRestoring
+	default:
+		return ErrServerIsTransferring
+	}
 }
 
 // HandlePowerAction is a helper function that can receive a power action and then process the
@@ -112,9 +166,28 @@ func (s *Server) HandlePowerAction(action PowerAction, waitSeconds ...int) error
 		//
 		// If we did successfully acquire the lock, make sure we release it once we're done
 		// executiong the power actions.
-		if err := s.powerLock.Acquire(); err == nil {
+		err := s.powerLock.Acquire()
+
+		// If the lock is held while the server is offline or starting, a start or restart is
+		// running its pre-boot steps or creating and starting the container. Terminating now
+		// races that boot: the kill is either lost because there is no container to kill yet,
+		// or the server is marked offline right before the boot starts the container, leaving
+		// a running server that reports itself as offline. Wait for the boot to finish and
+		// then terminate the process it started. If the boot does not finish in time, fall
+		// back to terminating without the lock so a stuck process can still be killed.
+		if err != nil && s.isBooting() {
+			log.Info("waiting for the server to finish booting before processing termination event")
+			ctx, cancel := context.WithTimeout(s.ctx, terminateBootWait)
+			defer cancel()
+			err = s.powerLock.TryAcquire(ctx)
+		}
+
+		if err == nil {
 			log.Info("acquired exclusive lock on power actions, processing event...")
 			defer cleanup()
+		} else if errors.Is(err, system.ErrLockerDestroyed) {
+			// The server is being deleted, which already stops its container.
+			return err
 		} else {
 			log.Warn("failed to acquire exclusive lock, ignoring failure for termination event")
 		}
@@ -186,12 +259,26 @@ func (s *Server) onBeforeStart() error {
 
 	// If a server has unlimited disk space, we don't care enough to block the startup to check remaining.
 	// However, we should trigger a size anyway, as it'd be good to kick it off for other processes.
-	if s.DiskSpace() <= 0 {
-		s.Filesystem().HasSpaceAvailable(true)
-	} else {
-		s.PublishConsoleOutputFromDaemon("Checking server disk space usage, this could take a few seconds...")
-		if err := s.Filesystem().HasSpaceErr(false); err != nil {
+	if config.Get().System.Quotas.Enabled {
+		s.PublishConsoleOutputFromDaemon("checking disk space via quota, just a second")
+		// get used disk space
+		used, err := quotas.GetQuota(s.Config().Uuid)
+		if err != nil {
+			log.WithField("error", err).Error("failed to get quota for server")
 			return err
+		}
+		// used space is greater than the configured disk space
+		if s.DiskSpace() > 0 && used >= s.DiskSpace() {
+			return errors.New("currently used disk space is more than allocated")
+		}
+	} else {
+		if s.DiskSpace() <= 0 {
+			s.Filesystem().HasSpaceAvailable(true)
+		} else {
+			s.PublishConsoleOutputFromDaemon("checking server disk space usage, this could take a few seconds...")
+			if err := s.Filesystem().HasSpaceErr(false); err != nil {
+				return err
+			}
 		}
 	}
 

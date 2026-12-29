@@ -1,11 +1,10 @@
 package server
 
 import (
-	"bytes"
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apex/log"
@@ -14,7 +13,6 @@ import (
 	"github.com/pwindows/phantom-wings/system"
 
 	"github.com/pwindows/phantom-wings/environment"
-	"github.com/pwindows/phantom-wings/remote"
 )
 
 var dockerEvents = []string{
@@ -24,9 +22,8 @@ var dockerEvents = []string{
 }
 
 type diskSpaceLimiter struct {
-	o      sync.Once
-	mu     sync.Mutex
-	server *Server
+	triggered atomic.Bool
+	server    *Server
 }
 
 type FeatureMatchPayload struct {
@@ -41,9 +38,7 @@ func newDiskLimiter(s *Server) *diskSpaceLimiter {
 
 // Reset the disk space limiter status.
 func (dsl *diskSpaceLimiter) Reset() {
-	dsl.mu.Lock()
-	dsl.o = sync.Once{}
-	dsl.mu.Unlock()
+	dsl.triggered.Store(false)
 }
 
 // Trigger the disk space limiter which will attempt to stop a running server instance within
@@ -52,12 +47,12 @@ func (dsl *diskSpaceLimiter) Reset() {
 // This function is only executed one time, so whenever a server is marked as booting the limiter
 // should be reset, so it can properly be triggered as needed.
 func (dsl *diskSpaceLimiter) Trigger() {
-	dsl.o.Do(func() {
+	if dsl.triggered.CompareAndSwap(false, true) {
 		dsl.server.PublishConsoleOutputFromDaemon("Server is exceeding the assigned disk space limit, stopping process now.")
 		if err := dsl.server.Environment.WaitForStop(dsl.server.Context(), time.Minute, true); err != nil {
 			dsl.server.Log().WithField("error", err).Error("failed to stop server after exceeding space limit!")
 		}
-	})
+	}
 }
 
 // processConsoleOutputEvent handles output from a server's Docker container
@@ -66,10 +61,11 @@ func (dsl *diskSpaceLimiter) Trigger() {
 // output lines to determine if the server is started yet, and if the output is
 // not being throttled, will send the data over to the websocket.
 func (s *Server) processConsoleOutputEvent(v []byte) {
-	// Always process the console output, but do this in a seperate thread since we
-	// don't really care about side-effects from this call, and don't want it to block
-	// the console sending logic.
-	go s.onConsoleOutput(v)
+	// Always check the console output, including lines that are throttled, so that
+	// the line marking the server as started is not missed. Lines are checked in
+	// the order they are read, and a server printing output quickly can no longer
+	// spawn an unbounded number of goroutines.
+	s.onConsoleOutput(v)
 
 	// If the console is being throttled, do nothing else with it, we don't want
 	// to waste time. This code previously terminated server instances after violating
@@ -159,7 +155,9 @@ func (s *Server) onConsoleOutput(data []byte) {
 	}
 
 	processConfiguration := s.ProcessConfiguration()
+	s.cfg.mu.RLock()
 	EggConfiguration := s.cfg.Egg.Features
+	s.cfg.mu.RUnlock()
 
 	// Make a copy of the data provided since it is by reference, otherwise you'll
 	// potentially introduce a race condition by modifying the value.
@@ -235,15 +233,9 @@ func (s *Server) onConsoleOutput(data []byte) {
 		}
 	}
 
-
-	// If the command sent to the server is one that should stop the server we will need to
-	// set the server to be in a stopping state, otherwise crash detection will kick in and
-	// cause the server to unexpectedly restart on the user.
-	if s.IsRunning() {
-		stop := processConfiguration.Stop
-
-		if stop.Type == remote.ProcessStopCommand && bytes.Equal(v, []byte(stop.Value)) {
-			s.Environment.SetState(environment.ProcessOfflineState)
-		}
-	}
+	// Output from the server process is never used to mark it as stopping or
+	// stopped, since the process controls what it prints. A server printing its own
+	// stop command could otherwise appear offline while still running, which stops
+	// its disk limit from being enforced. The environment marks the server as
+	// stopping when the stop command is actually sent to it.
 }

@@ -10,6 +10,8 @@ import (
 	"mime/multipart"
 	"net/http"
 	"time"
+
+	"github.com/pwindows/phantom-wings/config"
 )
 
 // PushArchiveToTarget POSTs the archive to the target node and returns the
@@ -20,6 +22,10 @@ func (t *Transfer) PushArchiveToTarget(url, token string, backups []string) ([]b
 
 	t.SendMessage("Preparing to stream server data to destination...")
 	t.SetStatus(StatusProcessing)
+
+	// Always include the configured storage pool identifier in the outgoing request headers.
+	// The destination can use this information to determine if it should skip copying files when both nodes share the same storage backend.
+	sp := config.Get().System.Transfers.StoragePool
 
 	a, err := t.Archive()
 	if err != nil {
@@ -61,15 +67,17 @@ func (t *Transfer) PushArchiveToTarget(url, token string, backups []string) ([]b
 		return nil, err
 	}
 	req.Header.Set("Authorization", token)
+	if sp.Enabled && sp.PoolName != "" {
+		req.Header.Set("X-Storage-Pool", sp.PoolName)
+	}
 
 	// Create a new multipart writer that writes the archive to the pipe.
 	mp := multipart.NewWriter(writer)
-	defer mp.Close()
 	req.Header.Set("Content-Type", mp.FormDataContentType())
 
 	// Create a new goroutine to write the archive to the pipe used by the
 	// multipart writer.
-	errChan := make(chan error)
+	errChan := make(chan error, 1)
 	go func() {
 		defer close(errChan)
 		defer writer.Close()
@@ -89,9 +97,10 @@ func (t *Transfer) PushArchiveToTarget(url, token string, backups []string) ([]b
 			return
 		}
 
-		ch := make(chan error)
+		ch := make(chan error, 1)
 		go func() {
 			defer close(ch)
+			defer src.Close()
 
 			if _, err := io.Copy(dest, mainTee); err != nil {
 				ch <- fmt.Errorf("failed to stream archive to destination: %w", err)
@@ -158,6 +167,7 @@ func (t *Transfer) PushArchiveToTarget(url, token string, backups []string) ([]b
 		t.Log().Debug("error while sending archive to destination")
 		return nil, err
 	}
+	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("unexpected status code from destination: %d", res.StatusCode)
 	}
@@ -167,24 +177,15 @@ func (t *Transfer) PushArchiveToTarget(url, token string, backups []string) ([]b
 		return nil, ctx.Err()
 	case err2 := <-errChan:
 		t.Log().Debug("stream completed")
-		if err != nil || err2 != nil {
-			if err == context.Canceled {
-				return nil, err
-			}
-
-			t.Log().WithError(err).Debug("failed to send archive to destination")
-			return nil, fmt.Errorf("http error: %w, multipart error: %v", err, err2)
+		if err2 != nil {
+			t.Log().WithError(err2).Debug("failed to send archive to destination")
+			return nil, fmt.Errorf("multipart error: %w", err2)
 		}
-		defer res.Body.Close()
 		t.Log().Debug("received response from destination")
 
-		v, err := io.ReadAll(res.Body)
+		v, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 		if err != nil {
 			return nil, fmt.Errorf("failed to read response body: %w", err)
-		}
-
-		if res.StatusCode != http.StatusOK {
-			return nil, errors.New(string(v))
 		}
 
 		return v, nil

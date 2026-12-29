@@ -1,16 +1,24 @@
-//go:build linux
-
 package server
 
 import (
 	"github.com/pwindows/phantom-wings/environment"
 	"github.com/pwindows/phantom-wings/environment/docker"
-	"github.com/pwindows/phantom-wings/remote"
 )
 
-func newProcessEnvironment(id string, image string, _ string, stop remote.ProcessStopConfiguration, cfg *environment.Configuration) (environment.ProcessEnvironment, error) {
-	return docker.New(id, &docker.Metadata{
-		Image: image,
-		Stop:  stop,
-	}, cfg)
+// DockerEnvironmentFactory is the default EnvironmentFactory. It creates a
+// Docker environment using the server's configured container image.
+func DockerEnvironmentFactory(s *Server, cfg *environment.Configuration) (environment.ProcessEnvironment, error) {
+	meta := docker.Metadata{
+		Image: s.Config().Container.Image,
+	}
+	return docker.New(s.ID(), &meta, cfg)
 }
+
+// The Docker environment must keep satisfying the optional interfaces, as the
+// type assertions on them would otherwise silently stop matching.
+var (
+	_ ImageAndStopConfigurable = (*docker.Environment)(nil)
+	_ Attachable               = (*docker.Environment)(nil)
+)
+
+var defaultEnvironmentFactory = DockerEnvironmentFactory

@@ -9,77 +9,14 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 
 	"emperror.dev/errors"
 
 	"github.com/pwindows/phantom-wings/config"
-	"github.com/pwindows/phantom-wings/environment"
+
 	"github.com/pwindows/phantom-wings/remote"
 	"github.com/pwindows/phantom-wings/system"
 )
-
-func (s *Server) Install() error {
-	return s.install(false)
-}
-
-func (s *Server) install(reinstall bool) error {
-	var err error
-	if !s.Config().SkipEggScripts {
-		s.Events().Publish(InstallStartedEvent, "")
-		err = s.internalInstall()
-	} else {
-		s.Log().Info("server configured to skip running installation scripts for this egg, not executing process")
-	}
-
-	s.Log().WithField("was_successful", err == nil).Debug("notifying panel of server install state")
-	if serr := s.SyncInstallState(err == nil, reinstall); serr != nil {
-		l := s.Log().WithField("was_successful", err == nil)
-		if err == nil {
-			l.WithField("error", err)
-		}
-		l.Warn("failed to notify panel of server install state")
-	}
-
-	s.Environment.SetState(environment.ProcessOfflineState)
-	s.Events().Publish(InstallCompletedEvent, "")
-	return errors.WithStackIf(err)
-}
-
-func (s *Server) Reinstall() error {
-	if s.Environment.State() != environment.ProcessOfflineState {
-		s.Log().Debug("waiting for server instance to enter a stopped state")
-		if err := s.Environment.WaitForStop(s.Context(), time.Second*10, true); err != nil {
-			return errors.WrapIf(err, "install: failed to stop running environment")
-		}
-	}
-
-	s.Log().Info("syncing server state with remote source before executing re-installation process")
-	if err := s.Sync(); err != nil {
-		return errors.WrapIf(err, "install: failed to sync server state with Panel")
-	}
-
-	return s.install(true)
-}
-
-func (s *Server) internalInstall() error {
-	script, err := s.client.GetInstallationScript(s.Context(), s.ID())
-	if err != nil {
-		return err
-	}
-	p, err := NewInstallationProcess(s, &script)
-	if err != nil {
-		return err
-	}
-
-	s.Log().Info("beginning installation process for server")
-	if err := p.Run(); err != nil {
-		return err
-	}
-
-	s.Log().Info("completed installation process for server")
-	return nil
-}
 
 type InstallationProcess struct {
 	Server *Server
@@ -91,15 +28,6 @@ func NewInstallationProcess(s *Server, script *remote.InstallationScript) (*Inst
 }
 
 func (ip *InstallationProcess) Run() error {
-	ip.Server.Log().Debug("acquiring installation process lock")
-	if !ip.Server.installing.SwapIf(true) {
-		return errors.New("install: cannot obtain installation lock")
-	}
-	defer func() {
-		ip.Server.Log().Debug("releasing installation process lock")
-		ip.Server.installing.Store(false)
-	}()
-
 	if err := ip.BeforeExecute(); err != nil {
 		return err
 	}
@@ -142,7 +70,7 @@ func (ip *InstallationProcess) BeforeExecute() error {
 }
 
 func (ip *InstallationProcess) Execute() error {
-	if err := ip.Server.EnsureDataDirectoryExists(); err != nil {
+	if _, err := ip.Server.EnsureDataDirectoryExists(); err != nil {
 		return err
 	}
 
@@ -187,11 +115,4 @@ func (ip *InstallationProcess) Execute() error {
 
 	ip.Server.Events().Publish(DaemonMessageEvent, "Installation process completed.")
 	return nil
-}
-
-func (s *Server) SyncInstallState(successful, reinstall bool) error {
-	return s.client.SetInstallationStatus(s.Context(), s.ID(), remote.InstallStatusRequest{
-		Successful: successful,
-		Reinstall:  reinstall,
-	})
 }

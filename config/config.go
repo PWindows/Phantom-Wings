@@ -3,11 +3,12 @@ package config
 import (
 	"bytes"
 	"crypto/tls"
+	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
@@ -16,6 +17,10 @@ import (
 	"gopkg.in/yaml.v2"
 )
 
+// DefaultTLSConfig sets sane defaults to use when configuring the internal
+// webserver to listen for public connections.
+//
+// @see https://blog.cloudflare.com/exposing-go-on-the-internet
 var DefaultTLSConfig = &tls.Config{
 	NextProtos: []string{"h2", "http/1.1"},
 	CipherSuites: []uint16{
@@ -29,7 +34,9 @@ var DefaultTLSConfig = &tls.Config{
 	PreferServerCipherSuites: true,
 	MinVersion:               tls.VersionTLS12,
 	MaxVersion:               tls.VersionTLS13,
-	CurvePreferences:         []tls.CurveID{tls.X25519, tls.CurveP256},
+	// X25519MLKEM768 is the hybrid post-quantum key exchange that current
+	// browsers offer first. The classical curves stay for older clients.
+	CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256},
 }
 
 var (
@@ -39,100 +46,316 @@ var (
 	_debugViaFlag bool
 )
 
+// Locker specific to writing the configuration to the disk, this happens
+// in areas that might already be locked, so we don't want to crash the process.
 var _writeLock sync.Mutex
 
+// ErrTokenEnvMismatch is returned by ResolveToken in strict mode when the
+// WINGS_TOKEN / WINGS_TOKEN_ID environment override differs from the token in
+// the configuration. The environment values are still resolved into c.Token,
+// so the override keeps winning at runtime.
+var ErrTokenEnvMismatch = errors.New("config: token does not match environment override")
+
+// SftpConfiguration defines the configuration of the internal SFTP server.
 type SftpConfiguration struct {
-	Address  string `default:"0.0.0.0" json:"bind_address" yaml:"bind_address"`
-	Port     int    `default:"2022" json:"bind_port" yaml:"bind_port"`
-	ReadOnly bool   `default:"false" yaml:"read_only"`
-	KeyOnly  bool   `default:"false" yaml:"key_only"`
+	// The bind address of the SFTP server.
+	Address string `default:"0.0.0.0" json:"bind_address" yaml:"bind_address"`
+	// The bind port of the SFTP server.
+	Port int `default:"2022" json:"bind_port" yaml:"bind_port"`
+	// If set to true, no write actions will be allowed on the SFTP server.
+	ReadOnly bool `default:"false" yaml:"read_only"`
+	// If set to true users won't be able to login using their password.
+	KeyOnly bool `default:"false" yaml:"key_only"`
+	// The maximum number of connections a single user may have open to a single
+	// server at once, or zero to use the default of 32. A user with access to
+	// several servers may have this many to each of them.
+	MaxConnectionsPerUser int `json:"-" yaml:"max_connections_per_user"`
+	// The maximum number of connections from a single IP address, or IPv6 /64
+	// network, that may be authenticating at once, or zero to use the default of
+	// 16. Raise this if clients connect through a proxy, since they then all
+	// appear to come from the address of the proxy.
+	MaxAuthenticatingConnectionsPerIP int `json:"-" yaml:"max_authenticating_connections_per_ip"`
 }
 
+// ApiConfiguration defines the configuration for the internal API that is
+// exposed by the Wings webserver.
 type ApiConfiguration struct {
+	// The interface that the internal webserver should bind to.
 	Host string `default:"0.0.0.0" yaml:"host"`
-	Port int    `default:"8080" yaml:"port"`
-	Ssl  struct {
+
+	// The port that the internal webserver should bind to.
+	Port int `default:"8080" yaml:"port"`
+
+	// SSL configuration for the daemon.
+	Ssl struct {
 		Enabled         bool   `json:"enabled" yaml:"enabled"`
 		CertificateFile string `json:"cert" yaml:"cert"`
 		KeyFile         string `json:"key" yaml:"key"`
 	}
+
+	// Determines if functionality for allowing remote download of files into server directories
+	// is enabled on this instance. If set to "true" remote downloads will not be possible for
+	// servers.
 	DisableRemoteDownload bool `json:"-" yaml:"disable_remote_download"`
-	RemoteDownload        struct {
+
+	// RemoteDownload contains configuration for server remote download functionality.
+	RemoteDownload struct {
+		// MaxRedirects controls how many HTTP redirects are followed when performing a remote download.
 		MaxRedirects int `default:"10" json:"max_redirects" yaml:"max_redirects"`
+		// Allowlist allows remote downloads to connect to otherwise blocked private
+		// or internal destinations. Entries may be hostnames, IP addresses or CIDR
+		// ranges. It can only be set in config.yml.
+		Allowlist []string `json:"-" yaml:"allowlist"`
 	} `json:"remote_download" yaml:"remote_download"`
-	UploadLimit    int64    `default:"100" json:"upload_limit" yaml:"upload_limit"`
+
+	// The maximum size for files uploaded through the Panel in MiB.
+	UploadLimit int64 `default:"100" json:"upload_limit" yaml:"upload_limit"`
+
+	// A list of IP address of proxies that may send a X-Forwarded-For header to set the true clients IP
 	TrustedProxies []string `json:"trusted_proxies" yaml:"trusted_proxies"`
+
+	// PanelAllowlist limits requests made with the node token, which only the Panel
+	// has, to these IP addresses or CIDR ranges. When it is empty, the default, the
+	// token is accepted from any address. When Wings is behind a reverse proxy, the
+	// proxy must be listed in trusted_proxies so that the Panel's own address is
+	// checked. It can only be set in config.yml.
+	PanelAllowlist []string `json:"-" yaml:"panel_allowlist"`
 }
 
+// RemoteQueryConfiguration defines the configuration settings for remote requests
+// from Wings to the Panel.
 type RemoteQueryConfiguration struct {
-	Timeout            int               `default:"30" yaml:"timeout"`
-	BootServersPerPage int               `default:"50" yaml:"boot_servers_per_page"`
-	CustomHeaders      map[string]string `yaml:"custom_headers"`
+	// The amount of time in seconds that Wings should allow for a request to the Panel API
+	// to complete. If this time passes the request will be marked as failed. If your requests
+	// are taking longer than 30 seconds to complete it is likely a performance issue that
+	// should be resolved on the Panel, and not something that should be resolved by upping this
+	// number.
+	Timeout int `default:"30" yaml:"timeout"`
+
+	// The number of servers to load in a single request to the Panel API when booting the
+	// Wings instance. A single request is initially made to the Panel to get this number
+	// of servers, and then the pagination status is checked and additional requests are
+	// fired off in parallel to request the remaining pages.
+	//
+	// It is not recommended to change this from the default as you will likely encounter
+	// memory limits on your Panel instance. In the grand scheme of things 4 requests for
+	// 50 servers is likely just as quick as two for 100 or one for 400, and will certainly
+	// be less likely to cause performance issues on the Panel.
+	BootServersPerPage int `default:"50" yaml:"boot_servers_per_page"`
+
+	//When using services like Cloudflare Access to manage access to
+	//a specific system via an external authentication system,
+	//it is possible to add special headers to bypass authentication.
+	//The mentioned headers can be appended to queries sent from Wings to the panel.
+	CustomHeaders map[string]string `yaml:"custom_headers"`
 }
 
+// SystemConfiguration defines basic system configuration settings.
 type SystemConfiguration struct {
-	RootDirectory    string `default:"/var/lib/phantom" json:"-" yaml:"root_directory"`
-	LogDirectory     string `default:"/var/log/phantom" json:"-" yaml:"log_directory"`
-	Data             string `default:"/var/lib/phantom/volumes" json:"-" yaml:"data"`
-	ArchiveDirectory string `default:"/var/lib/phantom/archives" json:"-" yaml:"archive_directory"`
-	BackupDirectory  string `default:"/var/lib/phantom/backups" json:"-" yaml:"backup_directory"`
-	TmpDirectory     string `default:"/tmp/phantom" json:"-" yaml:"tmp_directory"`
-	Username         string `default:"phantom" yaml:"username"`
-	Timezone         string `yaml:"timezone"`
+	// The root directory where all of the phantom data is stored at.
+	RootDirectory string `default:"/var/lib/phantom" json:"-" yaml:"root_directory"`
 
+	// Directory where logs for server installations and other wings events are logged.
+	LogDirectory string `default:"/var/log/phantom" json:"-" yaml:"log_directory"`
+
+	// Directory where the server data is stored at.
+	Data string `default:"/var/lib/phantom/volumes" json:"-" yaml:"data"`
+
+	// Directory where server archives for transferring will be stored.
+	ArchiveDirectory string `default:"/var/lib/phantom/archives" json:"-" yaml:"archive_directory"`
+
+	// Directory where local backups will be stored on the machine.
+	BackupDirectory string `default:"/var/lib/phantom/backups" json:"-" yaml:"backup_directory"`
+
+	// TmpDirectory specifies where temporary files for phantom installation processes
+	// should be created. This supports environments running docker-in-docker.
+	TmpDirectory string `default:"/tmp/phantom" json:"-" yaml:"tmp_directory"`
+
+	// The user that should own all of the server files, and be used for containers.
+	Username string `default:"phantom" yaml:"username"`
+
+	// The timezone for this Wings instance. This is detected by Wings automatically if possible,
+	// and falls back to UTC if not able to be detected. If you need to set this manually, that
+	// can also be done.
+	//
+	// This timezone value is passed into all containers created by Wings.
+	Timezone string `yaml:"timezone"`
+
+	// Definitions for the user that gets created to ensure that we can quickly access
+	// this information without constantly having to do a system lookup.
 	User struct {
+		// Rootless controls settings related to rootless container daemons.
 		Rootless struct {
-			Enabled      bool `yaml:"enabled" default:"false"`
-			ContainerUID int  `yaml:"container_uid" default:"0"`
-			ContainerGID int  `yaml:"container_gid" default:"0"`
+			// Enabled controls whether rootless containers are enabled.
+			Enabled bool `yaml:"enabled" default:"false"`
+			// ContainerUID controls the UID of the user inside the container.
+			// This should likely be set to 0 so the container runs as the user
+			// running Wings.
+			ContainerUID int `yaml:"container_uid" default:"0"`
+			// ContainerGID controls the GID of the user inside the container.
+			// This should likely be set to 0 so the container runs as the user
+			// running Wings.
+			ContainerGID int `yaml:"container_gid" default:"0"`
 		} `yaml:"rootless"`
-		Uid    int `yaml:"uid"`
-		Gid    int `yaml:"gid"`
+
+		Uid int `yaml:"uid"`
+		Gid int `yaml:"gid"`
+
+		// Passwd controls weather a passwd and group file is mounted in the container
+		// at /etc/passwd to resolve missing user/group issues inside the container
 		Passwd struct {
 			Enable    bool   `json:"enable" yaml:"enable" default:"true"`
 			Directory string `json:"directory" yaml:"directory" default:"/etc/phantom"`
 		} `json:"passwd" yaml:"passwd"`
 	} `json:"user" yaml:"user"`
 
+	// MachineID manages the mounting of a 'machine-id' file for containers as required for
+	// some game servers. I.E. Hytale
 	MachineID struct {
-		Enable    bool   `json:"enable" yaml:"enable" default:"true"`
+		// Enable controls if the machine-id file is generated and mounted into the server container
+		// This is enabled by default
+		Enable bool `json:"enable" yaml:"enable" default:"true"`
+		// FilePath is the full path to the machine-id file that will be generated and mounted
 		Directory string `json:"directory" yaml:"directory" default:"/etc/phantom/machine-id"`
 	} `json:"machine_id" yaml:"machine_id"`
 
-	DiskCheckInterval     int64  `default:"150" yaml:"disk_check_interval"`
-	ActivitySendInterval  int    `default:"60" yaml:"activity_send_interval"`
-	ActivitySendCount     int    `default:"100" yaml:"activity_send_count"`
-	CheckPermissionsOnBoot bool  `default:"true" yaml:"check_permissions_on_boot"`
-	EnableLogRotate       bool   `default:"true" yaml:"enable_log_rotate"`
-	WebsocketLogCount     int    `default:"150" yaml:"websocket_log_count"`
-	Sftp                  SftpConfiguration `yaml:"sftp"`
-	CrashDetection        CrashDetection    `yaml:"crash_detection"`
-	CrashActivityLogLines int    `default:"2" yaml:"crash_detection_activity_lines"`
-	Backups               Backups   `yaml:"backups"`
-	Transfers             Transfers `yaml:"transfers"`
-	OpenatMode            string `default:"auto" yaml:"openat_mode"`
+	// The amount of time in seconds that can elapse before a server's disk space calculation is
+	// considered stale and a re-check should occur. DANGER: setting this value too low can seriously
+	// impact system performance and cause massive I/O bottlenecks and high CPU usage for the Wings
+	// process.
+	//
+	// Set to 0 to disable disk checking entirely. This will always return 0 for the disk space used
+	// by a server and should only be set in extreme scenarios where performance is critical and
+	// disk usage is not a concern.
+	DiskCheckInterval int64 `default:"150" yaml:"disk_check_interval"`
+
+	// Quotas define is quota management is enabled on the Data directory
+	Quotas struct {
+		Enabled bool `json:"enabled" yaml:"enabled" default:"false"`
+	} `json:"quotas" yaml:"quotas"`
+
+	// ActivitySendInterval is the amount of time that should ellapse between aggregated server activity
+	// being sent to the Panel. By default this will send activity collected over the last minute. Keep
+	// in mind that only a fixed number of activity log entries, defined by ActivitySendCount, will be sent
+	// in each run.
+	ActivitySendInterval int `default:"60" yaml:"activity_send_interval"`
+
+	// ActivitySendCount is the number of activity events to send per batch.
+	ActivitySendCount int `default:"100" yaml:"activity_send_count"`
+
+	// HeartbeatInterval is the number of seconds between two heartbeats sent to the Panel. They
+	// let the Panel know that this node is running and which IP address it connects from. Set
+	// to 0 to send none.
+	HeartbeatInterval int `default:"60" yaml:"heartbeat_interval"`
+
+	// AddressChangeCommand is the path of a program to run with this machine's public IP address
+	// as its only argument, for example to request a certificate for it. It runs after Wings
+	// starts and whenever the Panel sees this node connect from another address, so it has to be
+	// safe to run again for the same one. It is only read from this file and can not be set by
+	// the Panel, since it runs as the user running Wings.
+	AddressChangeCommand string `json:"-" yaml:"address_change_command"`
+
+	// If set to true, file permissions for a server will be checked when the process is
+	// booted. This can cause boot delays if the server has a large amount of files. In most
+	// cases disabling this should not have any major impact unless external processes are
+	// frequently modifying a servers' files.
+	CheckPermissionsOnBoot bool `default:"true" yaml:"check_permissions_on_boot"`
+
+	// If set to false Wings will not attempt to write a log rotate configuration to the disk
+	// when it boots and one is not detected.
+	EnableLogRotate bool `default:"true" yaml:"enable_log_rotate"`
+
+	// The number of lines to send when a server connects to the websocket.
+	WebsocketLogCount int `default:"150" yaml:"websocket_log_count"`
+
+	Sftp SftpConfiguration `yaml:"sftp"`
+
+	CrashDetection CrashDetection `yaml:"crash_detection"`
+
+	// The ammount of lines the activity logs should log on server crash
+	CrashActivityLogLines int `default:"2" yaml:"crash_detection_activity_lines"`
+
+	Backups Backups `yaml:"backups"`
+
+	Transfers Transfers `yaml:"transfers"`
 }
 
 type CrashDetection struct {
-	CrashDetectionEnabled  bool `default:"true" yaml:"enabled"`
+	// CrashDetectionEnabled sets if crash detection is enabled globally for all servers on this node.
+	CrashDetectionEnabled bool `default:"true" yaml:"enabled"`
+
+	// Determines if Wings should detect a server that stops with a normal exit code of
+	// "0" as being crashed if the process stopped without any Wings interaction. E.g.
+	// the user did not press the stop button, but the process stopped cleanly.
 	DetectCleanExitAsCrash bool `default:"true" yaml:"detect_clean_exit_as_crash"`
-	Timeout                int  `default:"60" json:"timeout"`
+
+	// Timeout specifies the timeout between crashes that will not cause the server
+	// to be automatically restarted, this value is used to prevent servers from
+	// becoming stuck in a boot-loop after multiple consecutive crashes.
+	Timeout int `default:"60" json:"timeout"`
 }
 
 type Backups struct {
-	WriteLimit                  int    `default:"0" yaml:"write_limit"`
-	CompressionLevel            string `default:"best_speed" yaml:"compression_level"`
-	RemoveBackupsOnServerDelete bool   `default:"true" yaml:"remove_backups_on_server_delete"`
+	// WriteLimit imposes a Disk I/O write limit on backups to the disk, this affects all
+	// backup drivers as the archiver must first write the file to the disk in order to
+	// upload it to any external storage provider.
+	//
+	// If the value is less than 1, the write speed is unlimited,
+	// if the value is greater than 0, the write speed is the value in MiB/s.
+	//
+	// Defaults to 0 (unlimited)
+	WriteLimit int `default:"0" yaml:"write_limit"`
+
+	// CompressionLevel determines how much backups created by wings should be compressed.
+	//
+	// "none" -> no compression will be applied
+	// "best_speed" -> uses gzip level 1 for fast speed
+	// "best_compression" -> uses gzip level 9 for minimal disk space usage
+	//
+	// Defaults to "best_speed" (level 1)
+	CompressionLevel string `default:"best_speed" yaml:"compression_level"`
+
+	// RestoreHostAllowlist allows backup restore downloads to connect to otherwise blocked
+	// private/internal destinations. Entries may be hostnames, IP addresses, or CIDR ranges.
+	RestoreHostAllowlist []string `yaml:"restore_host_allowlist"`
+
+	// RemoveBackupsOnServerDelete deletes backups associated with a server when the server is deleted
+	RemoveBackupsOnServerDelete bool `default:"true" yaml:"remove_backups_on_server_delete"`
 }
 
 type Transfers struct {
+	// DownloadLimit imposes a Network I/O read limit when downloading a transfer archive.
+	//
+	// If the value is less than 1, the write speed is unlimited,
+	// if the value is greater than 0, the write speed is the value in MiB/s.
+	//
+	// Defaults to 0 (unlimited)
 	DownloadLimit int `default:"0" yaml:"download_limit"`
+
+	// StoragePool configures whether this node participates in a shared storage pool.
+	StoragePool StoragePoolConfiguration `yaml:"storage_pool"`
+}
+
+type StoragePoolConfiguration struct {
+	// Enabled signals that this node shares a common data volume with other nodes.
+	Enabled bool `default:"false" yaml:"enabled"`
+
+	// PoolName is a per-node identifier used to compare shared storage pool membership across nodes.
+	PoolName string `yaml:"pool_name"`
 }
 
 type ConsoleThrottles struct {
-	Enabled bool   `json:"enabled" yaml:"enabled" default:"true"`
-	Lines   uint64 `json:"lines" yaml:"lines" default:"2000"`
-	Period  uint64 `json:"line_reset_interval" yaml:"line_reset_interval" default:"100"`
+	// Whether or not the throttler is enabled for this instance.
+	Enabled bool `json:"enabled" yaml:"enabled" default:"true"`
+
+	// The total number of lines that can be output in a given Period period before
+	// a warning is triggered and counted against the server.
+	Lines uint64 `json:"lines" yaml:"lines" default:"2000"`
+
+	// The amount of time after which the number of lines processed is reset to 0. This runs in
+	// a constant loop and is not affected by the current console output volumes. By default, this
+	// will reset the processed line count back to 0 every 100ms.
+	Period uint64 `json:"line_reset_interval" yaml:"line_reset_interval" default:"100"`
 }
 
 type Token struct {
@@ -141,41 +364,97 @@ type Token struct {
 }
 
 type Configuration struct {
-	Token                    Token               `json:"-" yaml:"-"`
-	path                     string
-	Debug                    bool
-	AppName                  string              `default:"phantom" json:"app_name" yaml:"app_name"`
-	Uuid                     string
-	AuthenticationTokenId    string              `json:"token_id" yaml:"token_id"`
-	AuthenticationToken      string              `json:"token" yaml:"token"`
-	Api                      ApiConfiguration    `json:"api" yaml:"api"`
-	System                   SystemConfiguration `json:"system" yaml:"system"`
-	Docker                   DockerConfiguration `json:"docker" yaml:"docker"`
-	Throttles                ConsoleThrottles
-	PanelLocation            string                   `json:"-" yaml:"remote"`
-	RemoteQuery              RemoteQueryConfiguration `json:"remote_query" yaml:"remote_query"`
-	AllowedMounts            []string                 `json:"-" yaml:"allowed_mounts"`
-	SearchRecursion          SearchRecursion          `yaml:"Search"`
-	BlockBaseDirMount        bool                     `default:"true" json:"-" yaml:"BlockBaseDirMount"`
-	AllowedOrigins           []string                 `json:"allowed_origins" yaml:"allowed_origins"`
-	AllowCORSPrivateNetwork  bool                     `json:"allow_cors_private_network" yaml:"allow_cors_private_network"`
-	IgnorePanelConfigUpdates bool                     `json:"ignore_panel_config_updates" yaml:"ignore_panel_config_updates"`
+	Token Token `json:"-" yaml:"-"`
+
+	// The location from which this configuration instance was instantiated.
+	path string
+
+	// Determines if wings should be running in debug mode. This value is ignored
+	// if the debug flag is passed through the command line arguments.
+	Debug bool
+
+	// Determines if wings should run with minimal logging output. This value is
+	// ignored if debug mode is enabled.
+	Quiet bool
+
+	AppName string `default:"phantom" json:"app_name" yaml:"app_name"`
+
+	// A unique identifier for this node in the Panel.
+	Uuid string
+
+	// An identifier for the token which must be included in any requests to the panel
+	// so that the token can be looked up correctly.
+	AuthenticationTokenId string `json:"token_id" yaml:"token_id"`
+
+	// The token used when performing operations. Requests to this instance must
+	// validate against it.
+	AuthenticationToken string `json:"token" yaml:"token"`
+
+	Api    ApiConfiguration    `json:"api" yaml:"api"`
+	System SystemConfiguration `json:"system" yaml:"system"`
+	Docker DockerConfiguration `json:"docker" yaml:"docker"`
+
+	// Defines internal throttling configurations for server processes to prevent
+	// someone from running an endless loop that spams data to logs.
+	Throttles ConsoleThrottles
+
+	// The location where the panel is running that this daemon should connect to
+	// to collect data and send events.
+	PanelLocation string                   `json:"-" yaml:"remote"`
+	RemoteQuery   RemoteQueryConfiguration `json:"remote_query" yaml:"remote_query"`
+
+	// AllowedMounts is a list of allowed host-system mount points.
+	// This is required to have the "Server Mounts" feature work properly.
+	AllowedMounts []string `json:"-" yaml:"allowed_mounts"`
+
+	SearchRecursion SearchRecursion `yaml:"Search"`
+	// BlockBaseDirMount indicates whether mounting to /home/container is blocked.
+	// If true, mounting to /home/container is blocked.
+	// If false, mounting to /home/container is allowed.
+	BlockBaseDirMount bool `default:"true" json:"-" yaml:"BlockBaseDirMount"`
+
+	// AllowedOrigins is a list of allowed request origins.
+	// The Panel URL is automatically allowed, this is only needed for adding
+	// additional origins.
+	AllowedOrigins []string `json:"allowed_origins" yaml:"allowed_origins"`
+
+	// AllowCORSPrivateNetwork sets the `Access-Control-Allow-Private-Network` header which
+	// allows client browsers to make requests to internal IP addresses over HTTP.  This setting
+	// is only required by users running Wings without SSL certificates and using internal IP
+	// addresses in order to connect. Most users should NOT enable this setting.
+	AllowCORSPrivateNetwork bool `json:"allow_cors_private_network" yaml:"allow_cors_private_network"`
+
+	// IgnorePanelConfigUpdates causes confiuration updates that are sent by the panel to be ignored.
+	IgnorePanelConfigUpdates bool `json:"ignore_panel_config_updates" yaml:"ignore_panel_config_updates"`
 }
 
+// SearchRecursion holds the configuration for directory search recursion settings.
 type SearchRecursion struct {
-	BlacklistedDirs   []string `default:"[\"node_modules\", \".git\", \".wine\", \"appcache\", \"depotcache\", \"vendor\"]" yaml:"blacklisted_dirs" json:"blacklisted_dirs"`
-	MaxRecursionDepth int      `default:"8" yaml:"max_recursion_depth" json:"max_recursion_depth"`
+	// BlacklistedDirs is a list of directory names that should be excluded from the recursion.
+	BlacklistedDirs []string `default:"[\"node_modules\", \".git\", \".wine\", \"appcache\", \"depotcache\", \"vendor\"]" yaml:"blacklisted_dirs" json:"blacklisted_dirs"`
+
+	// MaxRecursionDepth specifies the maximum depth for directory recursion.
+	MaxRecursionDepth int `default:"8" yaml:"max_recursion_depth" json:"max_recursion_depth"`
 }
 
+// NewAtPath creates a new struct and set the path where it should be stored.
+// This function does not modify the currently stored global configuration.
 func NewAtPath(path string) (*Configuration, error) {
 	var c Configuration
+	// Configures the default values for many of the configuration options present
+	// in the structs. Values set in the configuration file take priority over the
+	// default values.
 	if err := defaults.Set(&c); err != nil {
 		return nil, err
 	}
+	// Track the location where we created this configuration.
 	c.path = path
 	return &c, nil
 }
 
+// Set the global configuration instance. This is a blocking operation such that
+// anything trying to set a different configuration value, or read the configuration
+// will be paused until it is complete.
 func Set(c *Configuration) {
 	mu.Lock()
 	defer mu.Unlock()
@@ -190,6 +469,48 @@ func Set(c *Configuration) {
 	_config = c
 }
 
+// ResolveToken populates the derived Token field, preferring values pinned
+// through the environment over those in the configuration itself.
+//
+// Set remote when the values came from the Panel. Local values may use
+// "file://" or "$VAR" indirection; expanding one sent over the network would
+// leak files and environment variables back out through the token we attach to
+// every request. Environment overrides must already match remote values so a
+// configuration update cannot leave Wings and the Panel using different keys.
+func (c *Configuration) ResolveToken(remote bool) error {
+	resolve := func(name, env, local string) (string, error) {
+		if remote && (strings.Contains(local, "$") || strings.HasPrefix(local, "file://")) {
+			return "", fmt.Errorf("config: remote %s cannot use token indirection", name)
+		}
+		if env != "" {
+			value, err := Expand(env)
+			if err != nil {
+				return "", err
+			}
+			if remote && value != local {
+				return "", fmt.Errorf("config: remote %s does not match environment override", name)
+			}
+			return value, nil
+		}
+		if remote {
+			return local, nil
+		}
+		return Expand(local)
+	}
+
+	var err error
+	if c.Token.ID, err = resolve("token ID", os.Getenv("WINGS_TOKEN_ID"), c.AuthenticationTokenId); err != nil {
+		return err
+	}
+	if c.Token.Token, err = resolve("token", os.Getenv("WINGS_TOKEN"), c.AuthenticationToken); err != nil {
+		return err
+	}
+	return nil
+}
+
+// SetDebugViaFlag tracks if the application is running in debug mode because of
+// a command line flag argument. If so we do not want to store that configuration
+// change to the disk.
 func SetDebugViaFlag(d bool) {
 	mu.Lock()
 	defer mu.Unlock()
@@ -197,32 +518,56 @@ func SetDebugViaFlag(d bool) {
 	_debugViaFlag = d
 }
 
+// Get returns the global configuration instance. This is a thread-safe operation
+// that will block if the configuration is presently being modified.
+//
+// Be aware that you CANNOT make modifications to the currently stored configuration
+// by modifying the struct returned by this function. The only way to make
+// modifications is by using the Update() function and passing data through in
+// the callback.
 func Get() *Configuration {
 	mu.RLock()
+	// Create a copy of the struct so that all modifications made beyond this
+	// point are immutable.
 	//goland:noinspection GoVetCopyLock
 	c := *_config
 	mu.RUnlock()
 	return &c
 }
 
+// Update performs an in-situ update of the global configuration object using
+// a thread-safe mutex lock. This is the correct way to make modifications to
+// the global configuration.
 func Update(callback func(c *Configuration)) {
 	mu.Lock()
 	defer mu.Unlock()
 	callback(_config)
 }
 
+// GetJwtAlgorithm returns the in-memory JWT algorithm.
 func GetJwtAlgorithm() *jwt.HMACSHA {
 	mu.RLock()
 	defer mu.RUnlock()
 	return _jwtAlgo
 }
 
+var renameFile = os.Rename
+
+// WriteToDisk writes the configuration to the disk. This is a thread safe operation
+// and will only allow one write at a time. Additional calls while writing are
+// queued up.
 func WriteToDisk(c *Configuration) error {
 	_writeLock.Lock()
 	defer _writeLock.Unlock()
+
 	//goland:noinspection GoVetCopyLock
 	ccopy := *c
-	if _debugViaFlag {
+	// If debugging is set with the flag, don't save that to the configuration file,
+	// otherwise you'll always end up in debug mode.
+	mu.RLock()
+	debugViaFlag := _debugViaFlag
+	mu.RUnlock()
+	if debugViaFlag {
 		ccopy.Debug = false
 	}
 	if c.path == "" {
@@ -232,12 +577,65 @@ func WriteToDisk(c *Configuration) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(c.path, b, 0o600); err != nil {
+	targetPath := c.path
+	if resolved, err := filepath.EvalSymlinks(c.path); err == nil {
+		targetPath = resolved
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	} else if st, lerr := os.Lstat(c.path); lerr == nil && st.Mode()&os.ModeSymlink != 0 {
+		if linkTarget, rerr := os.Readlink(c.path); rerr == nil {
+			if !filepath.IsAbs(linkTarget) {
+				linkTarget = filepath.Join(filepath.Dir(c.path), linkTarget)
+			}
+			targetPath = linkTarget
+		}
+	}
+
+	dir := filepath.Dir(targetPath)
+	tmp, err := os.CreateTemp(dir, ".config-*.yml.tmp")
+	if err != nil {
 		return err
 	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := renameFile(tmpPath, targetPath); err != nil {
+		if !errors.Is(err, syscall.EBUSY) {
+			return err
+		}
+		// When config.yml is bind-mounted as a single file (e.g. in Docker),
+		// renaming over the mount point fails with EBUSY; fall back to an
+		// in-place write while keeping cleanup=true so tmpPath is removed.
+		if err := os.WriteFile(targetPath, b, 0o600); err != nil {
+			return err
+		}
+		return nil
+	}
+	cleanup = false
 	return nil
 }
 
+// FromFile reads the configuration from the provided file and stores it in the
+// global singleton for this instance.
 func FromFile(path string) error {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -247,38 +645,41 @@ func FromFile(path string) error {
 	if err != nil {
 		return err
 	}
+
 	if err := yaml.Unmarshal(b, c); err != nil {
 		return err
 	}
-	c.Token = Token{
-		ID:    os.Getenv("WINGS_TOKEN_ID"),
-		Token: os.Getenv("WINGS_TOKEN"),
-	}
-	if c.Token.ID == "" {
-		c.Token.ID = c.AuthenticationTokenId
-	}
-	if c.Token.Token == "" {
-		c.Token.Token = c.AuthenticationToken
-	}
+
 	ApplyPlatformDefaults(c)
-	c.Token.ID, err = Expand(c.Token.ID)
-	if err != nil {
+	if err := c.ResolveToken(false); err != nil {
 		return err
 	}
-	c.Token.Token, err = Expand(c.Token.Token)
-	if err != nil {
-		return err
-	}
+
+	// Store this configuration in the global state.
 	Set(c)
 	return nil
 }
 
+// ConfigureDirectories ensures that all the system directories exist on the
+// system. These directories are created so that only the owner can read the data,
+// and no other users.
+//
+// This function IS NOT thread-safe.
 func ConfigureDirectories() error {
 	root := _config.System.RootDirectory
 	log.WithField("path", root).Debug("ensuring root data directory exists")
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return err
 	}
+
+	// There are a non-trivial number of users out there whose data directories are actually a
+	// symlink to another location on the disk. If we do not resolve that final destination at this
+	// point things will appear to work, but endless errors will be encountered when we try to
+	// verify accessed paths since they will all end up resolving outside the expected data directory.
+	//
+	// For the sake of automating away as much of this as possible, see if the data directory is a
+	// symlink, and if so resolve to its final real path, and then update the configuration to use
+	// that.
 	if d, err := filepath.EvalSymlinks(_config.System.Data); err != nil {
 		if !os.IsNotExist(err) {
 			return err
@@ -286,26 +687,32 @@ func ConfigureDirectories() error {
 	} else if d != _config.System.Data {
 		_config.System.Data = d
 	}
+
 	log.WithField("path", _config.System.Data).Debug("ensuring server data directory exists")
 	if err := os.MkdirAll(_config.System.Data, 0o700); err != nil {
 		return err
 	}
+
 	log.WithField("path", _config.System.TmpDirectory).Debug("ensuring temporary data directory exists")
 	if err := os.MkdirAll(_config.System.TmpDirectory, 0o700); err != nil {
 		return err
 	}
+
 	log.WithField("path", _config.System.ArchiveDirectory).Debug("ensuring archive data directory exists")
 	if err := os.MkdirAll(_config.System.ArchiveDirectory, 0o700); err != nil {
 		return err
 	}
+
 	log.WithField("path", _config.System.BackupDirectory).Debug("ensuring backup data directory exists")
 	if err := os.MkdirAll(_config.System.BackupDirectory, 0o700); err != nil {
 		return err
 	}
+
 	log.WithField("path", _config.System.User.Passwd.Directory).Debug("ensuring passwd directory exists")
 	if err := os.MkdirAll(_config.System.User.Passwd.Directory, 0o700); err != nil {
 		return err
 	}
+
 	log.WithField("path", _config.System.MachineID.Directory).Debug("ensuring machine-id directory exists")
 	if err := os.MkdirAll(_config.System.MachineID.Directory, 0o700); err != nil {
 		return err
@@ -313,20 +720,40 @@ func ConfigureDirectories() error {
 	return nil
 }
 
+// GetStatesPath returns the location of the JSON file that tracks server states.
 func (sc *SystemConfiguration) GetStatesPath() string {
-	return path.Join(sc.RootDirectory, "/states.json")
+	return filepath.Join(sc.RootDirectory, "states.json")
 }
 
+// Expand expands an input string by calling [os.ExpandEnv] to expand all
+// environment variables, then checks if the value is prefixed with `file://`
+// to support reading the value from a file.
+//
+// NOTE: the order of expanding environment variables first then checking if
+// the value references a file is important. This behaviour allows a user to
+// pass a value like `file://${CREDENTIALS_DIRECTORY}/token` to allow us to
+// work with credentials loaded by systemd's `LoadCredential` (or `LoadCredentialEncrypted`)
+// options without the user needing to assume the path of `CREDENTIALS_DIRECTORY`
+// or use a preStart script to read the files for us.
 func Expand(v string) (string, error) {
+	// Expand environment variables within the string.
+	//
+	// NOTE: this may cause issues if the string contains `$` and doesn't intend
+	// on getting expanded, however we are using this for our tokens which are
+	// all alphanumeric characters only.
 	v = os.ExpandEnv(v)
+
+	// Handle files.
 	const filePrefix = "file://"
 	if strings.HasPrefix(v, filePrefix) {
 		p := v[len(filePrefix):]
+
 		b, err := os.ReadFile(p)
 		if err != nil {
-			return "", nil
+			return "", err
 		}
 		v = string(bytes.TrimRight(bytes.TrimRight(b, "\r"), "\n"))
 	}
+
 	return v, nil
 }

@@ -23,7 +23,6 @@ type Metadata struct {
 }
 
 var _ environment.ProcessEnvironment = (*Environment)(nil)
-var _ environment.ConsoleAttachable = (*Environment)(nil)
 
 type Environment struct {
 	mu sync.RWMutex
